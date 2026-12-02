@@ -235,6 +235,7 @@ macro_rules! impl_formats {
 }
 
 impl_formats! {
+    GyroflowProtobuf => gyroflow::GyroflowProtobuf,
     GoPro     => gopro::GoPro,
     Sony      => sony::Sony,
     Canon     => canon::Canon,
@@ -242,8 +243,7 @@ impl_formats! {
     Dji       => dji::Dji,
     Xtra      => xtra::Xtra,
     Insta360  => insta360::Insta360,
-    GyroflowGcsv     => gyroflow::GyroflowGcsv,
-    GyroflowProtobuf => gyroflow::GyroflowProtobuf,
+    GyroflowGcsv => gyroflow::GyroflowGcsv,
     BlackBox  => blackbox::BlackBox,
     BlackmagicBraw => blackmagic::BlackmagicBraw,
     RedR3d    => red::RedR3d,
