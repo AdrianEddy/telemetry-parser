@@ -792,9 +792,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-types"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9d822b9262d72ef4a171e736d60682bdbb3e2a51a4aea9614616f3183d75b92"
+checksum = "e1adb4bea7959c4154202647572b3cc26524d4eb207bf89cf2a7acd6f25abaa6"
 dependencies = [
  "serde",
  "smallvec",
