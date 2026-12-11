@@ -137,6 +137,46 @@ impl<R: Read + Seek> Seek for PatchingLimitingStream<R> {
     }
 }
 
+/// The most top-level boxes `index_tail` steps through: a file it's for has its media data and index among its first few
+/// (the Osmo 360's are `ftyp`, two `free`, `mdat`, `moov`), and a fragmented one has thousands, one seek each
+const INDEX_TAIL_MAX_BOXES: usize = 16;
+
+/// The most bytes `index_tail` reports, the end the largest files are read of (`parse_mp4`): more isn't an index and the
+/// boxes after it, but media data after them
+const INDEX_TAIL_MAX_SIZE: u64 = 500 * 1024 * 1024;
+
+/// How many bytes at the end of the file its index (`moov`) and the boxes after it take, when the index comes after the
+/// media data (`mdat`), found from the top-level boxes' headers (ISO/IEC 14496-12 §4.2): none for an index before it (at
+/// the start, which is read), or one not among the first `INDEX_TAIL_MAX_BOXES` boxes, or more than `INDEX_TAIL_MAX_SIZE`
+fn index_tail<T: Read + Seek>(stream: &mut T, size: u64) -> Result<Option<u64>> {
+    let mut pos = 0;
+    let mut after_media = false;
+    for _ in 0..INDEX_TAIL_MAX_BOXES {
+        if size.saturating_sub(pos) < 8 { break; }
+        stream.seek(SeekFrom::Start(pos))?;
+        let mut len = stream.read_u32::<BigEndian>()? as u64;
+        let mut name = [0u8; 4];
+        stream.read_exact(&mut name)?;
+        let mut header_size = 8;
+        if len == 1 { // Large box
+            len = stream.read_u64::<BigEndian>()?;
+            header_size = 16;
+        } else if len == 0 { // Up to the end of the file
+            len = size - pos;
+        }
+        match &name {
+            b"moov" => return Ok(Some(size - pos).filter(|tail| after_media && *tail <= INDEX_TAIL_MAX_SIZE)),
+            b"mdat" => after_media = true,
+            _ => {}
+        }
+        match box_end(pos, len, header_size).filter(|end| *end <= size) {
+            Some(end) => pos = end,
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
 pub fn parse_mp4<T: Read + Seek>(stream: &mut T, size: u64) -> mp4parse::Result<mp4parse::MediaContext> {
     if size > 10*1024*1024 {
         // With large files we can save a lot of time by only parsing actual MP4 box structure, skipping track data itself.
@@ -165,6 +205,12 @@ pub fn parse_mp4<T: Read + Seek>(stream: &mut T, size: u64) -> mp4parse::Result<
             }
             stream.seek(SeekFrom::Start(0))?;
         }
+        // An index after the media data with boxes after it, more than the end that's read: DJI's Osmo 360 writes one of
+        // its own (`camd`, 50 MB on a long clip) after it. Missing the index, the parse would read the whole file
+        if let Ok(Some(tail)) = index_tail(stream, size) {
+            read_mb = read_mb.max(tail.div_ceil(1024 * 1024) as usize);
+        }
+        stream.seek(SeekFrom::Start(0))?;
 
         let mut all = read_beginning_and_end(stream, size, read_mb*1024*1024)?;
         if let Some(pos) = memchr::memmem::find(&all, b"mdat").filter(|pos| *pos >= 4) { // after its size
@@ -1348,5 +1394,37 @@ mod tests {
         let mut other = mdhd_hdlr(1, 0, "GoPro TCD");
         patch_mdhd_timescale(&mut other);
         assert_eq!(other, mdhd_hdlr(1, 0, "GoPro TCD"));
+    }
+
+    /// A stream that counts the bytes read from it
+    struct Counted<R> { inner: R, read: u64 }
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+    impl<R: Seek> Seek for Counted<R> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> { self.inner.seek(pos) }
+    }
+
+    /// DJI's Osmo 360 writes a box of its own (`camd`) after the index, larger than the end `parse_mp4` reads of a file
+    /// of its size: the index is still found, without reading the whole file
+    #[test]
+    fn the_index_is_found_before_a_large_box_after_it() {
+        let boxed = |typ: &[u8], body: Vec<u8>| [&(body.len() as u32 + 8).to_be_bytes()[..], typ, &body].concat();
+        let mut mvhd = vec![0; 4 + 8]; // The version, flags and dates
+        mvhd.extend(600u32.to_be_bytes()); // The timescale
+        mvhd.extend([0; 100 - 16]);
+        let media = 40 << 20;
+        let mut mdat = [&1u32.to_be_bytes()[..], b"mdat", &(16 + media as u64).to_be_bytes()].concat(); // A large box
+        mdat.resize(16 + media, 0);
+        let file = [boxed(b"ftyp", b"isom\0\0\0\0isom".to_vec()), mdat, boxed(b"moov", boxed(b"mvhd", mvhd)), boxed(b"camd", vec![7; 20 << 20])].concat();
+        let mut stream = Counted { inner: Cursor::new(&file), read: 0 };
+        let context = parse_mp4(&mut stream, file.len() as u64).unwrap();
+        assert_eq!(context.timescale.map(|t| t.0), Some(600));
+        // Both ends, as far back as the index: not the whole file
+        assert!(stream.read < file.len() as u64, "read {} of the {} bytes", stream.read, file.len());
     }
 }
