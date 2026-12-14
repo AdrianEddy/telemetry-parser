@@ -65,16 +65,22 @@ impl BlackBox {
 
     fn parse_field_name(field: &str) -> FieldType {
         if let Some(pos) = field.find('[') {
-            let idx = (&field[pos+1..pos+2]).parse::<u8>().unwrap();
+            // Read the whole index: `servo[15]` used to be parsed from a single
+            // digit, so every channel >= 10 overwrote slot 1.
+            let end = field.find(']').unwrap_or(field.len());
+            let idx = field[pos + 1..end].parse::<u8>().unwrap_or(0);
             match &field[..pos] {
                 "GPS_coord" |
                 "GPS_home" => FieldType::Vector2(field[..pos].to_owned(), idx),
 
                 "setpoint" |
                 "rcCommand" |
-                "rcCommands" => FieldType::Vector4(field[..pos].to_owned(), idx),
+                "rcCommands" |
+                "rcData" => FieldType::Vector4(field[..pos].to_owned(), idx),
                 "motor" |
-                "debug" => FieldType::Vector8(field[..pos].to_owned(), idx),
+                "debug" |
+                "eRPM" |
+                "servo" => FieldType::Vector8(field[..pos].to_owned(), idx),
 
                 _ => FieldType::Vector3(field[..pos].to_owned(), idx)
             }
@@ -149,7 +155,8 @@ impl BlackBox {
             },
             TagValue::Vec_TimeArray2_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeArray2 { t: time, v: [val as f64, 0.0] }),
-                _ => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ if (i as usize) < 2 => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ => log::warn!("Dropping index {}: does not fit the 2-component vector", i),
             },
             TagValue::Vec_TimeVector3_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeVector3 { t: time, x: val as f64, ..Default::default() }),
@@ -159,11 +166,13 @@ impl BlackBox {
             },
             TagValue::Vec_TimeArray4_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeArray4 { t: time, v: [val as f64, 0.0, 0.0, 0.0] }),
-                _ => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ if (i as usize) < 4 => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ => log::warn!("Dropping index {}: does not fit the 4-component vector", i),
             }
             TagValue::Vec_TimeArray8_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeArray8 { t: time, v: [val as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }),
-                _ => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ if (i as usize) < 8 => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ => log::warn!("Dropping index {}: does not fit the 8-component vector", i),
             }
             _ => { panic!("Unknown field type"); }
         }
@@ -187,4 +196,92 @@ struct HeaderTagDesc {
 struct Columns {
     columns: Vec<HeaderTagDesc>,
     descriptions: Vec<Rc<RefCell<TagDescription>>>
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn width_of(name: &str) -> u8 {
+        match BlackBox::parse_field_name(name) {
+            FieldType::Vector2(..) => 2,
+            FieldType::Vector3(..) => 3,
+            FieldType::Vector4(..) => 4,
+            FieldType::Vector8(..) => 8,
+            FieldType::Single(_) => 1,
+        }
+    }
+
+    fn index_of(name: &str) -> u8 {
+        match BlackBox::parse_field_name(name) {
+            FieldType::Vector2(_, i) |
+            FieldType::Vector3(_, i) |
+            FieldType::Vector4(_, i) |
+            FieldType::Vector8(_, i) => i,
+            FieldType::Single(_) => panic!("{name} should be a vector"),
+        }
+    }
+
+    // `servo[15]` used to be parsed from a single digit, so index 1 was read
+    // and every channel >= 10 overwrote slot 1.
+    #[test]
+    fn parses_multi_digit_indices() {
+        assert_eq!(index_of("servo[15]"), 15);
+        assert_eq!(index_of("rcCommand[3]"), 3);
+        assert_eq!(index_of("GPS_home[1]"), 1);
+    }
+
+    // Wide fields that used to fall through to Vector3 and lose components.
+    #[test]
+    fn maps_wide_telemetry_fields() {
+        assert_eq!(width_of("servo[15]"), 8);
+        assert_eq!(width_of("eRPM[3]"), 8);
+        assert_eq!(width_of("rcData[2]"), 4);
+        assert_eq!(width_of("debug[7]"), 8);
+        assert_eq!(width_of("motor[1]"), 8);
+        // Unchanged behaviour for the fields that were already right.
+        assert_eq!(width_of("gyroADC[1]"), 3);
+        assert_eq!(width_of("setpoint[3]"), 4);
+        assert_eq!(width_of("GPS_coord[1]"), 2);
+    }
+
+    fn desc_with(value: TagValue) -> TagDescription {
+        TagDescription {
+            group: GroupId::Custom("test".to_owned().into()),
+            id: TagId::Custom("test".to_owned().into()),
+            native_id: None,
+            description: "test".to_owned(),
+            value,
+        }
+    }
+
+    // An index that does not fit the type must not panic nor corrupt a slot.
+    #[test]
+    fn drops_out_of_range_indices() {
+        let mut desc = desc_with(TagValue::Vec_TimeArray8_f64(ValueType::new_parsed(|_| String::new(), Vec::new(), Vec::new())));
+        BlackBox::insert_value_to_vec(&mut desc, 0.0, 1.0, 0, false);
+        BlackBox::insert_value_to_vec(&mut desc, 0.0, 2.0, 3, false);
+        BlackBox::insert_value_to_vec(&mut desc, 0.0, 99.0, 8, false);
+        BlackBox::insert_value_to_vec(&mut desc, 0.0, 99.0, 200, false);
+
+        if let TagValue::Vec_TimeArray8_f64(ref v) = desc.value {
+            let v = v.get();
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].v[0], 1.0);
+            assert_eq!(v[0].v[3], 2.0);
+            assert_eq!(v[0].v[7], 0.0);
+        } else {
+            panic!("unexpected tag value");
+        }
+    }
+
+    #[test]
+    fn out_of_range_index_does_not_panic_on_vector2() {
+        let mut desc = desc_with(TagValue::Vec_TimeArray2_f64(ValueType::new_parsed(|_| String::new(), Vec::new(), Vec::new())));
+        BlackBox::insert_value_to_vec(&mut desc, 0.0, 1.0, 0, false);
+        BlackBox::insert_value_to_vec(&mut desc, 0.0, 9.0, 2, false);
+        if let TagValue::Vec_TimeArray2_f64(ref v) = desc.value {
+            assert_eq!(v.get()[0].v, [1.0, 0.0]);
+        }
+    }
 }
