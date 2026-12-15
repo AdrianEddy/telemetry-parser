@@ -33,22 +33,17 @@ const GRID_HALF_WINDOW: usize = 25;
 /// So each packet is timed by a straight-line fit of anchor against reading
 /// index over the packets around it. The fit averages the sawtooth out and
 /// follows the wander. A packet that arrives a whole packet early or late
-/// means readings were lost; the grid is split there, so no fit spans the gap.
-pub(super) fn reading_grid(packets: &[(i64, usize)]) -> Option<Vec<(f64, f64)>> {
+/// means readings were lost; a frame that has no packet between it and the
+/// next leaves the same gap. Both split the grid so no fit spans missing
+/// readings, and a sparse packet is timed at the stated 1 kHz period itself.
+pub(super) fn reading_grid(packets: &[(i64, usize)], sample_rate: f64) -> Option<Vec<(f64, f64)>> {
     if packets.len() < 2 {
         return None;
     }
-    // The typical period anchors the gap test and times a packet with no
-    // neighbour on its side of a gap.
-    let mut periods: Vec<f64> = packets.windows(2)
-        .filter(|w| w[0].1 > 0 && w[1].0 > w[0].0)
-        .map(|w| (w[1].0 - w[0].0) as f64 / w[0].1 as f64)
-        .collect();
-    if periods.is_empty() {
+    let period = 1e6 / sample_rate.max(1.0);
+    if !period.is_finite() || period <= 0.0 {
         return None;
     }
-    let mid = periods.len() / 2;
-    let period = *periods.select_nth_unstable_by(mid, f64::total_cmp).1;
 
     let mut grid = Vec::with_capacity(packets.len());
     let mut start = 0;
@@ -56,6 +51,9 @@ pub(super) fn reading_grid(packets: &[(i64, usize)]) -> Option<Vec<(f64, f64)>> 
         let mut end = start + 1;
         while end < packets.len() {
             let (previous, next) = (packets[end - 1], packets[end]);
+            if previous.1 == 0 || next.0 <= previous.0 {
+                break;
+            }
             let expected = previous.1 as f64 * period;
             let tolerance = (previous.1 as f64 / 2.0).max(2.0) * period;
             if ((next.0 - previous.0) as f64 - expected).abs() > tolerance {
@@ -319,4 +317,35 @@ pub(super) fn frame_duration(table: &[(u32, u32)]) -> Option<f64> {
 /// Whole sensor readout from DJI's line period in nanoseconds.
 pub(super) fn line_readout_ms(line_ns: u32, sensor_rows: u32) -> Option<f64> {
     (line_ns > 0 && sensor_rows > 0).then(|| f64::from(line_ns) * f64::from(sensor_rows) / 1_000_000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reading_grid;
+
+    #[test]
+    fn sparse_packets_keep_their_own_reading_period() {
+        let packets = [(0, 20), (40_000, 20), (80_000, 20)];
+        let grid = reading_grid(&packets, 1000.0).unwrap();
+        assert_eq!(grid, vec![(0.0, 1000.0), (40_000.0, 1000.0), (80_000.0, 1000.0)]);
+    }
+
+    #[test]
+    fn consecutive_packets_keep_the_fitted_reading_period() {
+        let packets = [(0, 20), (19_900, 20), (39_800, 20)];
+        let grid = reading_grid(&packets, 1000.0).unwrap();
+        assert_eq!(grid.len(), 3);
+        assert!((grid[0].1 - 995.0).abs() < 0.01);
+        assert!((grid[1].1 - 995.0).abs() < 0.01);
+        assert!((grid[2].1 - 995.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn packet_gap_splits_the_grid() {
+        let packets = [(0, 20), (19_900, 20), (60_000, 20), (79_900, 20)];
+        let grid = reading_grid(&packets, 1000.0).unwrap();
+        assert_eq!(grid.len(), 4);
+        assert!((grid[1].1 - 995.0).abs() < 0.01);
+        assert!((grid[2].1 - 995.0).abs() < 0.01);
+    }
 }
