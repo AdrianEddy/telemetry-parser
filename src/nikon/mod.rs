@@ -33,7 +33,9 @@ impl Nikon {
         v
     }
 
-    pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], _filepath: P, _options: &crate::InputOptions) -> Option<Self> {
+    pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], filepath: P, options: &crate::InputOptions) -> Option<Self> {
+        // Nikon files have no motion data. If a .gcsv with the same name exists, skip this reader so the sidecar lookup in lib.rs loads it
+        if !options.dont_look_for_sidecar_files && filesystem::file_with_extension(filepath.as_ref().to_str().unwrap_or_default(), "gcsv").is_some() { return None; }
         if memmem::find(buffer, b"Nikon").is_some() && memmem::find(buffer, b"NCTG").is_some() {
             return Some(Self {
                 model: None,
