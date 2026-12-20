@@ -1192,6 +1192,12 @@ pub fn get_video_metadata<T: Read + Seek>(stream: &mut T, filesize: u64) -> Resu
     Err(ErrorKind::Other.into())
 }
 
+/// The video metadata of an R3D clip, read from all its parts. `path` can be any part. `get_video_metadata` can't read
+/// R3D, which isn't an ISO base media file
+pub fn get_r3d_video_metadata(path: &str) -> Result<VideoMetadata> {
+    crate::red::RedR3d::video_metadata(path)
+}
+
 pub const fn fourcc(s: &str) -> u32 {
     let s = s.as_bytes();
     (s[3] as u32) | ((s[2] as u32) << 8) | ((s[1] as u32) << 16) | ((s[0] as u32) << 24)
