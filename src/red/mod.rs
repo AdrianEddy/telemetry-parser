@@ -1202,27 +1202,18 @@ impl RedR3d {
         (width > 0 && height > 0).then_some((width, height))
     }
 
-    /// The video metadata of the clip that the R3D file `path` belongs to ([`util::get_r3d_video_metadata`]). The size and
-    /// frame rate come from the first part's header, and the frame count covers all the parts, counted as `parse` counts them
-    pub(crate) fn video_metadata(path: &str) -> Result<util::VideoMetadata> {
-        let (mut image_size, mut video_rate, mut frames) = (None, None, 0u64);
-        for part in Self::detect_all_parts(path)? {
-            if filesystem::get_extension(&part) == "rmd" { continue; }
-            let mut file = filesystem::open_file(&part)?;
-            let stream = &mut *file.file;
-            let filesize = stream.seek(SeekFrom::End(0))?;
-            // The header up to the end of its first video stream descriptor
-            let mut header = [0u8; 0x44 + 24];
-            if Self::read_at(stream, 0, &mut header).is_err() || &header[4..8] != b"RED2" { break; }
-            image_size = image_size.or(Self::image_size(&header));
-            video_rate = video_rate.or(Self::video_rate(&header));
-            let header_end = (BigEndian::read_u32(&header) as u64).div_ceil(4096) * 4096;
-            frames += match Self::indexed_atoms(stream, filesize, header_end)? {
-                Ok(atoms) => atoms.frames.len(),
-                Err(why) => Self::walked_atoms(stream, filesize, header_end, &part, &why)?.frames.len(),
-            } as u64;
-        }
-        let ((width, height), (num, den)) = image_size.zip(video_rate).ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("{path} has no RED2 header with a video stream descriptor")))?;
+    /// The video metadata of an R3D file ([`util::get_video_metadata`]): the size and frame rate in its header, and its
+    /// frames, counted as `parse` counts them
+    pub(crate) fn video_metadata<S: Read + Seek + ?Sized>(stream: &mut S, filesize: u64) -> Result<util::VideoMetadata> {
+        // The header up to the end of its first video stream descriptor
+        let mut header = [0u8; 0x44 + 24];
+        Self::read_at(stream, 0, &mut header)?;
+        let ((width, height), (num, den)) = Self::image_size(&header).zip(Self::video_rate(&header)).ok_or_else(|| Error::new(ErrorKind::InvalidData, "R3D header has no video stream descriptor"))?;
+        let header_end = (BigEndian::read_u32(&header) as u64).div_ceil(4096) * 4096;
+        let frames = match Self::indexed_atoms(stream, filesize, header_end)? {
+            Ok(atoms) => atoms.frames.len(),
+            Err(why) => Self::walked_atoms(stream, filesize, header_end, "the R3D file", &why)?.frames.len(),
+        };
         let fps = num as f64 / den as f64;
         Ok(util::VideoMetadata { width: width as usize, height: height as usize, fps, duration_s: frames as f64 / fps, rotation: 0 })
     }
