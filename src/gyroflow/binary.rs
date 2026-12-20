@@ -87,6 +87,9 @@ pub struct GyroflowProtobuf {
     // Set when the input is a frame of a CinemaDNG sequence whose frames carry
     // the messages (see cdng/mod.rs): the path the sequence starts at.
     dng_path: Option<String>,
+
+    // A stabilizer sample too far from its frame's start was left out (logged once).
+    warned_far_stabilizer_sample: bool,
 }
 
 /// Frame rate of the encoded file — the cadence `SampleInfo::timestamp_ms` runs
@@ -1170,35 +1173,49 @@ impl GyroflowProtobuf {
 
         // ---- IBIS (in-body image stabilization) ----
         // gyroflow's sony::stab_collect expects:
-        //   * IBIS.Data  : Vec<TimeVector3<i32>>  with t in microseconds, FRAME-RELATIVE
-        //                  in [0, frame_interval). Required because
-        //                  sony::ISTemp::calc_time_diff resolves cross-frame jumps
-        //                  by adding `frame_interval` once when dt is negative — only
-        //                  correct when each frame's t values stay within one cycle.
-        //                  x/y are nanometers (image displacement, signs already +X right
-        //                  / +Y down per the proto's UNIFIED STABILIZER SIGN CONVENTION).
+        //   * IBIS.Data  : Vec<TimeVector3<i32>>  with t in microseconds, FRAME-RELATIVE:
+        //                  from the readout of the frame's first row, which is on the
+        //                  camera clock FirstFrameTimestamp after the message's time in
+        //                  the video. gyroflow puts every sample back on the camera clock
+        //                  and takes each frame's samples by their times (it times a
+        //                  Gyroflow protobuf's stabilizer by its picture, see
+        //                  sony::ISTemp::picture_timed). x/y are nanometers (image
+        //                  displacement, signs already +X right / +Y down per the proto's
+        //                  UNIFIED STABILIZER SIGN CONVENTION).
         //   * IBIS.Data2 : Vec<TimeVector3<i32>> aligned 1:1 with Data,
         //                  z = roll_angle_milli_degrees (gyroflow does s.z / 1000.0 to
         //                  reach degrees in frame_transform.rs).
         //
-        // Guard samples (proto-spec) that fall outside this frame's nominal interval
-        // are intentionally dropped — they are physically located in adjacent frames
-        // and the consumer reaches them by walking is.t backward/forward across the
-        // global per-frame index, which is exactly what sony::search_top_idx2 does.
+        // Every sample a message carries is passed on, whichever frame its time is in:
+        // the samples before the frame's first row's readout (the proto asks them to
+        // cover the rows' exposure middles, which start half an exposure before it,
+        // plus a guard sample or two on each side), and the guard samples it repeats
+        // from the messages around it (gyroflow takes each time once). A sample more than
+        // MAX_STABILIZER_SAMPLE_OFFSET_US from its frame's start has a broken time and
+        // is left out. A sample without a time (a single one, for the whole frame) is
+        // timed at the frame's middle row's exposure middle: between such samples the
+        // rows read the positions in between, as with a steady motion.
         // The IBIS roll's pivot in the proto is the principal point in sensor coords;
         // gyroflow's existing kernel pivots about (cx, cy) of the OUTPUT image. For
         // typical sensors with the principal point at the sensor center this matches.
-        let frame_interval_us = self.nominal_frame_interval_us();
+        const MAX_STABILIZER_SAMPLE_OFFSET_US: f64 = 10_000_000.0;
+        let untimed_us = frame_start_gyro_us + frame_readout_us_unsigned / 2.0 - exposure_time_us / 2.0;
+        let mut far = 0usize;
+        let mut near_frame = |dt: f64| {
+            let near = dt.abs() < MAX_STABILIZER_SAMPLE_OFFSET_US;
+            if !near { far += 1; }
+            near
+        };
         if !frame.ibis.is_empty() {
             let mut shifts:  Vec<TimeVector3<i32>> = Vec::with_capacity(frame.ibis.len());
             let mut angles:  Vec<TimeVector3<i32>> = Vec::with_capacity(frame.ibis.len());
             let mut combined: Vec<(f64, &gyroflow_proto::IbisData)> = frame.ibis.iter()
-                .map(|s| (s.sample_timestamp_us.unwrap_or(frame_start_gyro_us), s))
+                .map(|s| (s.sample_timestamp_us.unwrap_or(untimed_us), s))
                 .collect();
             combined.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             for (t_abs_us, s) in combined {
                 let dt = t_abs_us - frame_start_gyro_us;
-                if dt < 0.0 || dt >= frame_interval_us { continue; }
+                if !near_frame(dt) { continue; }
                 let t_rel_us = dt.round() as i32;
                 // SIGN FLIP: the proto's UNIFIED STABILIZER SIGN CONVENTION reports IBIS
                 // shift as IMAGE-CONTENT displacement (= negative of the sensor's mechanical
@@ -1227,27 +1244,31 @@ impl GyroflowProtobuf {
 
         // ---- Lens OIS ----
         // gyroflow's sony::stab_collect expects LensOSS.Data : Vec<TimeVector3<i32>>
-        // with t in microseconds (frame-relative, in [0, frame_interval) — same
-        // wrap reasoning as IBIS above) and x/y in nanometers (image displacement).
-        // The proto's signs already match (+X right / +Y down).
+        // with t in microseconds (frame-relative, from the readout of the frame's first
+        // row; every sample passed on, as for IBIS above) and x/y in nanometers (image
+        // displacement). The proto's signs already match (+X right / +Y down).
         if !frame.ois.is_empty() {
             let mut combined: Vec<(f64, &gyroflow_proto::LensOisData)> = frame.ois.iter()
-                .map(|s| (s.sample_timestamp_us.unwrap_or(frame_start_gyro_us), s))
+                .map(|s| (s.sample_timestamp_us.unwrap_or(untimed_us), s))
                 .collect();
             combined.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let shifts: Vec<TimeVector3<i32>> = combined.into_iter().filter_map(|(t_abs_us, s)| {
+            let mut shifts: Vec<TimeVector3<i32>> = Vec::with_capacity(combined.len());
+            for (t_abs_us, s) in combined {
                 let dt = t_abs_us - frame_start_gyro_us;
-                if dt < 0.0 || dt >= frame_interval_us { return None; }
-                Some(TimeVector3 {
+                if !near_frame(dt) { continue; }
+                shifts.push(TimeVector3 {
                     t: dt.round() as i32,
                     x: s.shift_x_nm.round() as i32,
                     y: s.shift_y_nm.round() as i32,
                     z: 0,
-                })
-            }).collect();
+                });
+            }
             if !shifts.is_empty() {
                 insert_tag(tag_map, tag!(parsed GroupId::LensOSS, TagId::Data, "Lens OSS shift table", Vec_TimeVector3_i32, |v| format!("{:?}", v), shifts, vec![]), options);
             }
+        }
+        if far > 0 && !std::mem::replace(&mut self.warned_far_stabilizer_sample, true) {
+            log::warn!("Gyroflow protobuf: frame {} has {far} IBIS / OIS sample(s) more than {} s from its start, left out as broken times (logged once)", frame.frame_number, MAX_STABILIZER_SAMPLE_OFFSET_US / 1e6);
         }
 
         // ---- EIS (in-camera applied transform) ----
@@ -1385,23 +1406,6 @@ impl GyroflowProtobuf {
                      |v| format!("{:?}", v), gps_vec, vec![]),
                 options);
         }
-    }
-
-    /// Frame interval in microseconds derived from the most appropriate header
-    /// frame rate. Matches the `frame_interval` value gyroflow's
-    /// `sony::ISTemp::calc_time_diff` uses for cross-frame wraparound math
-    /// (= `(1_000_000.0 / fps) as i32` in `sony::stab_collect`).
-    fn nominal_frame_interval_us(&self) -> f64 {
-        // record_frame_rate is the muxed cadence — same as the per-frame
-        // wall-clock cadence used by `info.timestamp_ms`. Fall back to
-        // sensor_frame_rate, then 60fps, to avoid div-by-zero.
-        let clip = self.clip();
-        let fps = match clip {
-            Some(c) if c.record_frame_rate > 0.0 => c.record_frame_rate as f64,
-            Some(c) if c.sensor_frame_rate > 0.0 => c.sensor_frame_rate as f64,
-            _ => 60.0,
-        };
-        1.0e6 / fps
     }
 
     /// EXPOSURE PRECEDENCE per the proto: exposure_time_us → numerator/denominator
@@ -1590,5 +1594,92 @@ impl GyroflowProtobuf {
             "raw_mesh":    raw_mesh,
             "divisions_2d":[1, 1],
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: f64 = 20_000.0; // 50 fps
+
+    /// A frame of a 50 fps clip whose first row is read out at `start`, carrying the IBIS and OIS samples at `times`
+    fn frame(n: u32, start: f64, times: &[f64]) -> gyroflow_proto::Main {
+        let header = (n == 1).then(|| gyroflow_proto::Header {
+            camera: Some(gyroflow_proto::header::CameraMetadata { camera_brand: "Test".into(), ..Default::default() }),
+            clip: Some(gyroflow_proto::header::ClipMetadata {
+                frame_width: 1920, frame_height: 1080, record_frame_rate: 50.0, file_frame_rate: 50.0, frame_readout_time_us: 5_000.0,
+                ..Default::default()
+            }),
+        });
+        gyroflow_proto::Main {
+            magic_string: "GyroflowProtobuf".into(),
+            protocol_version: 1,
+            header,
+            frame: Some(gyroflow_proto::FrameMetadata {
+                start_timestamp_us: start,
+                end_timestamp_us: start + 5_000.0,
+                frame_number: n,
+                ibis: times.iter().map(|t| gyroflow_proto::IbisData { sample_timestamp_us: Some(*t), shift_x_nm: *t as f32, ..Default::default() }).collect(),
+                ois: times.iter().map(|t| gyroflow_proto::LensOisData { sample_timestamp_us: Some(*t), shift_x_nm: *t as f32, ..Default::default() }).collect(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The IBIS and OIS sample times (frame-relative, µs) of every parsed frame
+    fn stabilizer_times(messages: Vec<gyroflow_proto::Main>) -> Vec<(Vec<i32>, Vec<i32>)> {
+        let mut parser = GyroflowProtobuf { vendor: "Gyroflow".into(), imu_orientation: "XYZ".into(), ..Default::default() };
+        let samples = parser.parse_messages(messages, |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default());
+        samples.iter().map(|s| {
+            let map = s.tag_map.as_ref().unwrap();
+            let times = |group: GroupId| map.get(&group).and_then(|g| g.get_t(TagId::Data) as Option<&Vec<TimeVector3<i32>>>).map(|v| v.iter().map(|x| x.t).collect()).unwrap_or_default();
+            (times(GroupId::IBIS), times(GroupId::LensOSS))
+        }).collect()
+    }
+
+    #[test]
+    fn stabilizer_samples_before_the_first_rows_readout_are_passed_on() {
+        // The camera clock runs an hour ahead. Each message carries the samples of [start - 25 ms, start - 5 ms), more than a
+        // frame interval before its first row's readout, plus one guard sample on either side that the next and the previous
+        // messages carry too: every one is passed on, with its time from its message's frame's first row (gyroflow takes
+        // each time once)
+        let clock = 3_600_000_000.0;
+        let messages: Vec<_> = (0..4u32).map(|i| {
+            let start = clock + i as f64 * INTERVAL;
+            let times: Vec<f64> = (-1..=4).map(|k| start - 25_000.0 + k as f64 * 5_000.0).collect();
+            frame(i + 1, start, &times)
+        }).collect();
+        let parsed = stabilizer_times(messages);
+        assert_eq!(parsed.len(), 4);
+        for (ibis, ois) in &parsed {
+            assert_eq!(*ibis, vec![-30_000, -25_000, -20_000, -15_000, -10_000, -5_000]);
+            assert_eq!(ibis, ois);
+        }
+    }
+
+    #[test]
+    fn a_stabilizer_sample_far_from_its_frame_is_left_out() {
+        // A broken time twenty seconds ahead
+        let messages = vec![
+            frame(1, 0.0,      &[1_000.0, 6_000.0, 11_000.0, 20_000_000.0]),
+            frame(2, INTERVAL, &[INTERVAL + 1_000.0, INTERVAL + 6_000.0]),
+        ];
+        let parsed = stabilizer_times(messages);
+        assert_eq!(parsed[0].0, vec![1_000, 6_000, 11_000]);
+        assert_eq!(parsed[1].0, vec![1_000, 6_000]);
+    }
+
+    #[test]
+    fn a_sample_without_a_time_is_the_middle_rows() {
+        // One sample for the whole frame: it's timed at the middle row's exposure middle, half the 5 ms readout after the
+        // first row's readout and half the 2 ms exposure before it
+        let mut message = frame(1, 1_000_000.0, &[]);
+        let frame = message.frame.as_mut().unwrap();
+        frame.exposure_time_us = Some(2_000.0);
+        frame.ibis = vec![gyroflow_proto::IbisData { sample_timestamp_us: None, shift_x_nm: 100.0, ..Default::default() }];
+        frame.ois = vec![gyroflow_proto::LensOisData { sample_timestamp_us: None, shift_x_nm: 100.0, ..Default::default() }];
+        let parsed = stabilizer_times(vec![message]);
+        assert_eq!(parsed[0], (vec![1_500], vec![1_500]));
     }
 }
