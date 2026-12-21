@@ -1150,14 +1150,17 @@ pub fn get_video_metadata_from_track(track: &mp4parse::Track) -> Result<VideoMet
 }
 
 pub fn get_video_metadata<T: Read + Seek>(stream: &mut T, filesize: u64) -> Result<VideoMetadata> { // -> (width, height, fps, duration_s, rotation)
-    let mut header = [0u8; 4];
+    let mut header = [0u8; 8];
     stream.read_exact(&mut header)?;
     stream.seek(SeekFrom::Start(0))?;
 
-    if header == [0x06, 0x0E, 0x2B, 0x34] { // MXF header
+    if header[..4] == [0x06, 0x0E, 0x2B, 0x34] { // MXF header
         let mut md = VideoMetadata::default();
         crate::sony::mxf::parse(stream, filesize, |_|(), Arc::new(AtomicBool::new(false)), Some(&mut md), &crate::InputOptions::default(), crate::sony::Sony::parse_metadata)?;
         return Ok(md);
+    }
+    if &header[4..] == b"RED2" { // R3D header
+        return crate::red::RedR3d::video_metadata(stream, filesize);
     }
 
     // Special case for BRAW: the frame is the picture the Blackmagic RAW SDK decodes (`BlackmagicBraw::picture_size`, the

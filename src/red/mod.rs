@@ -1202,6 +1202,22 @@ impl RedR3d {
         (width > 0 && height > 0).then_some((width, height))
     }
 
+    /// The video metadata of an R3D file ([`util::get_video_metadata`]): the size and frame rate in its header, and its
+    /// frames, counted as `parse` counts them
+    pub(crate) fn video_metadata<S: Read + Seek + ?Sized>(stream: &mut S, filesize: u64) -> Result<util::VideoMetadata> {
+        // The header up to the end of its first video stream descriptor
+        let mut header = [0u8; 0x44 + 24];
+        Self::read_at(stream, 0, &mut header)?;
+        let ((width, height), (num, den)) = Self::image_size(&header).zip(Self::video_rate(&header)).ok_or_else(|| Error::new(ErrorKind::InvalidData, "R3D header has no video stream descriptor"))?;
+        let header_end = (BigEndian::read_u32(&header) as u64).div_ceil(4096) * 4096;
+        let frames = match Self::indexed_atoms(stream, filesize, header_end)? {
+            Ok(atoms) => atoms.frames.len(),
+            Err(why) => Self::walked_atoms(stream, filesize, header_end, "the R3D file", &why)?.frames.len(),
+        };
+        let fps = num as f64 / den as f64;
+        Ok(util::VideoMetadata { width: width as usize, height: height as usize, fps, duration_s: frames as f64 / fps, rotation: 0 })
+    }
+
     /// The segment table of the clip, in its RMD sidecar ([`crate::segment_table::read_rmd`]), checked against the clip's
     /// frames once it's parsed. `None` when the clip has no RMD or the RMD no table
     pub(crate) fn segment_table(&self) -> Option<crate::segment_table::Found> {
