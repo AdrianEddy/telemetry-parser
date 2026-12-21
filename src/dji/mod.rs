@@ -450,7 +450,7 @@ impl Dji {
             let attitude: Vec<_> = held_imu.iter().filter_map(|h| h.attitude.as_ref().map(|a| (anchor(h, a.0), a.1))).collect();
             let raw: Vec<_> = held_imu.iter().filter_map(|h| h.raw.as_ref().map(|r| (anchor(h, r.0 as u32), r.1.len()))).collect();
             // One packet cannot be fitted; it is spaced by the stated rate.
-            let grid = |packets: Vec<(i64, usize)>| timing::reading_grid(&packets)
+            let grid = |packets: Vec<(i64, usize)>| timing::reading_grid(&packets, sample_rate)
                 .unwrap_or_else(|| packets.iter().map(|p| (p.0 as f64, 1e6 / sample_rate)).collect())
                 .into_iter();
             let mut attitude_grid = grid(attitude);
