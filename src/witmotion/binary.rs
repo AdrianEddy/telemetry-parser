@@ -103,6 +103,10 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
                     });
                 }
             }
+            0x5555..=0x5558 | 0x555A | 0x555F => { // Port status, pressure, GPS and register outputs
+                // Not used, but skip the whole packet to stay aligned with the next one
+                let _ = checksum(tag, &mut stream, 8);
+            }
             _ => {
                 log::warn!("Unknown tag! 0x{:02x}", tag);
             }
@@ -147,5 +151,63 @@ fn checksum<T: Read + Seek>(tag: u16, stream: &mut T, item_size: u64) -> Result<
     } else {
         log::error!("Invalid checksum! {} != {} | {:04x} {}", calculated_sum, sum, tag, crate::util::to_hex(&buf));
         Err(Error::from(ErrorKind::InvalidData))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(typ: u8, data: [u8; 8]) -> Vec<u8> {
+        let mut packet = vec![0x55, typ];
+        packet.extend(data);
+        packet.push(packet.iter().fold(0u8, |sum, &x| sum.wrapping_add(x)));
+        packet
+    }
+
+    fn parse_log(types: &[u8]) -> GroupedTagMap {
+        let mut log = Vec::new();
+        for i in 0..4u8 {
+            for &typ in types {
+                log.extend(packet(typ, match typ {
+                    0x50 => [24, 1, 2, 3, 4, 5, i * 10, 0], // 10 ms apart
+                    _ => [0, i + 1, 0, 0, 0, 0, 0, 0],
+                }));
+            }
+        }
+        let size = log.len() as u64;
+        let input = crate::Input::from_stream(&mut Cursor::new(log), size, "log.bin", |_| (), Default::default()).unwrap();
+        assert_eq!(input.camera_type(), "WitMotion");
+        input.samples.unwrap().remove(0).tag_map.unwrap()
+    }
+
+    fn gyro(map: &GroupedTagMap) -> Vec<(i64, f64)> {
+        match &map[&GroupId::Gyroscope][&TagId::Data].value {
+            TagValue::Vec_TimeVector3_f64(v) => v.get().iter().map(|x| ((x.t * 1000.0).round() as i64, x.x)).collect(),
+            _ => panic!("Unexpected gyro type")
+        }
+    }
+
+    fn quaternions(map: &GroupedTagMap) -> usize {
+        match &map[&GroupId::Quaternion][&TagId::Data].value {
+            TagValue::Vec_TimeQuaternion_f64(v) => v.get().len(),
+            _ => panic!("Unexpected quaternion type")
+        }
+    }
+
+    #[test]
+    fn packets_after_an_unused_output_are_read() {
+        let expected = vec![(0, 15.625), (10, 31.25), (20, 46.875), (30, 62.5)];
+
+        let map = parse_log(&[0x50, 0x51, 0x52, 0x59]);
+        assert_eq!((gyro(&map), quaternions(&map)), (expected.clone(), 4));
+
+        for typ in [0x55, 0x56, 0x57, 0x58, 0x5A, 0x5F] {
+            // The next packet is the quaternion, or the time of the next reading
+            let map = parse_log(&[0x50, 0x51, 0x52, typ, 0x59]);
+            assert_eq!((gyro(&map), quaternions(&map)), (expected.clone(), 4), "before the quaternion: 0x{typ:02x}");
+            let map = parse_log(&[0x50, 0x51, 0x52, 0x59, typ]);
+            assert_eq!((gyro(&map), quaternions(&map)), (expected.clone(), 4), "before the time: 0x{typ:02x}");
+        }
     }
 }
