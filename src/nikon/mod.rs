@@ -33,8 +33,11 @@ impl Nikon {
         v
     }
 
-    pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], _filepath: P, _options: &crate::InputOptions) -> Option<Self> {
+    pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], filepath: P, options: &crate::InputOptions) -> Option<Self> {
         if memmem::find(buffer, b"Nikon").is_some() && memmem::find(buffer, b"NCTG").is_some() {
+            // Nikon files have no motion data, so a .jsonl or .gcsv with the same name is left to the sidecar lookup in lib.rs
+            let path = filepath.as_ref().to_str().unwrap_or_default();
+            if !options.dont_look_for_sidecar_files && ["jsonl", "gcsv", "JSONL", "GCSV"].iter().any(|x| filesystem::file_with_extension(path, x).is_some()) { return None; }
             return Some(Self {
                 model: None,
                 lens: None,
