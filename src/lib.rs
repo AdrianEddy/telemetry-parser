@@ -128,7 +128,7 @@ macro_rules! impl_formats {
                 // If nothing was detected, check if there's a file with the same name but different extension
                 if !options.dont_look_for_sidecar_files {
                     if let Some(path) = filepath.as_ref().to_str() {
-                        if ext.as_deref() == Some("mp4") || ext.as_deref() == Some("mov") || ext.as_deref() == Some("mkv") {
+                        if matches!(ext.as_deref(), Some("mp4" | "mov" | "mkv" | "r3d" | "nev")) {
                             // jsonl first: it carries the full per-frame protobuf telemetry
                             // (lens profile, timing, IBIS/OIS), so when a clip has both it is
                             // the one the user meant.
