@@ -684,7 +684,7 @@ pub(crate) fn find_box<R: Read + Seek>(stream: &mut R, start: u64, end: u64, typ
 
 /// The `moov` box's payload of an ISO base media file, found by walking its top-level boxes. `None` for a file that
 /// isn't one (its first box isn't a box that fits) or has no `moov` before a box that can't be stepped over
-fn read_moov<R: Read + Seek>(stream: &mut R, size: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_moov<R: Read + Seek>(stream: &mut R, size: u64) -> Result<Option<Vec<u8>>> {
     let Some((at, len)) = find_box(stream, 0, size, b"moov", true)? else { return Ok(None) };
     stream.seek(SeekFrom::Start(at))?;
     crate::util::read_data(stream, len).map(Some)

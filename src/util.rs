@@ -206,7 +206,11 @@ pub fn parse_mp4<T: Read + Seek>(stream: &mut T, size: u64) -> mp4parse::Result<
     }
     // The whole file, from its start rather than wherever the caller's reads left the stream
     stream.seek(SeekFrom::Start(0))?;
-    mp4parse::read_mp4(stream, mp4parse::ParseStrictness::Permissive)
+    mp4parse::read_mp4(stream, mp4parse::ParseStrictness::Permissive).or_else(|e| {
+        // Obfuscated ZRAW chunk offsets fail here. Z CAM can write a 17 MB `moov` ahead of `mdat`, more than the beginning read above
+        let moov = crate::zcam::read_zraw_moov(stream, size).ok_or(e)?;
+        mp4parse::read_mp4(&mut std::io::Cursor::new(&moov), mp4parse::ParseStrictness::Permissive)
+    })
 }
 
 /// The most bytes of a sample read at once: a sample a larger read is asked of isn't read (and is reported), so a size a

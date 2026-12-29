@@ -784,18 +784,21 @@ fn readout_dir_to_gyroflow_i32(dir: ReadOutDirection) -> i32 {
 /// ZRAW files XOR every 32-bit word of the video track's `stco`, version/flags
 /// included, with the `mvhd` creation time. mp4parse then reads a garbage entry
 /// count and fails with UnexpectedEOF, so undo it in place before parsing.
-/// `co64` is assumed to be scrambled the same way, there's no sample of it yet.
+/// The `co64` of a file over 4 GB is scrambled the same way, except for the high
+/// word of each 64-bit offset: that one is inverted, whatever the creation time.
 /// `buf` must start at a top-level box, like the buffer built in `util::parse_mp4`.
-pub(crate) fn deobfuscate_zraw_chunk_offsets(buf: &mut [u8]) {
+/// Returns whether there was anything to undo.
+pub(crate) fn deobfuscate_zraw_chunk_offsets(buf: &mut [u8]) -> bool {
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
     let child = |b: &[u8], r: &std::ops::Range<usize>, name: &[u8; 4]| child_boxes(b, r.clone()).into_iter().find(|x| &x.0 == name).map(|x| x.1);
 
-    let Some(moov) = child(buf, &(0..buf.len()), b"moov") else { return };
-    let Some(mvhd) = child(buf, &moov, b"mvhd") else { return };
-    if mvhd.len() < 8 || buf[mvhd.start] != 0 { return; } // Only version 0 (32-bit creation time) seen so far
+    let Some(moov) = child(buf, &(0..buf.len()), b"moov") else { return false };
+    let Some(mvhd) = child(buf, &moov, b"mvhd") else { return false };
+    if mvhd.len() < 8 || buf[mvhd.start] != 0 { return false; } // Only version 0 (32-bit creation time) seen so far
     let key = be32(buf, mvhd.start + 4);
-    if key == 0 { return; }
+    if key == 0 { return false; }
 
+    let mut found = false;
     for (name, trak) in child_boxes(buf, moov) {
         if &name != b"trak" { continue; }
         let Some(stbl) = [b"mdia", b"minf", b"stbl"].into_iter().try_fold(trak, |r, n| child(buf, &r, n)) else { continue };
@@ -807,16 +810,23 @@ pub(crate) fn deobfuscate_zraw_chunk_offsets(buf: &mut [u8]) {
             let end = co.start + 8 + count * entry_size;
             if end > co.end { continue; }
             for at in (co.start..end).step_by(4) {
-                let raw = be32(buf, at);
-                // A co64 high half is tiny in any real file and the key (seconds since 1904) has its top bits set,
-                // so the smaller of the two is right whether the camera scrambled the high halves or only the low ones
                 let co64_high = entry_size == 8 && at >= co.start + 8 && (at - co.start) % 8 == 0;
-                let v = if co64_high { raw.min(raw ^ key) } else { raw ^ key };
+                let v = be32(buf, at) ^ if co64_high { u32::MAX } else { key };
                 buf[at..at + 4].copy_from_slice(&v.to_be_bytes());
             }
+            found = true;
             log::debug!("zcam: de-obfuscated ZRAW {} with {count} entries, key {key:#010x}", String::from_utf8_lossy(&name));
         }
     }
+    found
+}
+
+/// The `moov` box of a ZRAW file, its chunk offsets de-obfuscated. `None` for a file without obfuscated ones
+pub(crate) fn read_zraw_moov<T: Read + Seek>(stream: &mut T, size: u64) -> Option<Vec<u8>> {
+    let payload = crate::segment_table::read_moov(stream, size).ok()??;
+    let box_size = u32::try_from(payload.len() + 8).ok()?;
+    let mut moov = [&box_size.to_be_bytes()[..], b"moov", &payload].concat();
+    deobfuscate_zraw_chunk_offsets(&mut moov).then_some(moov)
 }
 
 /// (fourcc, payload range) of each box in `range`, stopping at the first malformed one.
