@@ -159,7 +159,7 @@ impl Dji {
         let mut stated_sensor_fps = None;
         // Only the first sample of the track has the clip metadata
         let mut clip_meta_read = false;
-        let mut sample_rate = 2000.0;
+        let mut stated_imu_rate = None;
         // let mut global_quat_i = 0;
 
         // let mut first_vsync = 0;
@@ -191,7 +191,7 @@ impl Dji {
                         stated_sensor_fps = Some(v);
                     }
                     if let Some(v) = clip.imu_sampling_rate.as_ref().map(|h| h.imu_sampling_rate as f64) {
-                        sample_rate = v;
+                        stated_imu_rate = Some(v).filter(|v| *v > 0.0);
                     }
 
                     let v = serde_json::to_value(&clip).map_err(|_| Error::new(ErrorKind::Other, "Serialize error"));
@@ -450,8 +450,9 @@ impl Dji {
             let attitude: Vec<_> = held_imu.iter().filter_map(|h| h.attitude.as_ref().map(|a| (anchor(h, a.0), a.1))).collect();
             let raw: Vec<_> = held_imu.iter().filter_map(|h| h.raw.as_ref().map(|r| (anchor(h, r.0 as u32), r.1.len()))).collect();
             // One packet cannot be fitted; it is spaced by the stated rate.
-            let grid = |packets: Vec<(i64, usize)>| timing::reading_grid(&packets, sample_rate)
-                .unwrap_or_else(|| packets.iter().map(|p| (p.0 as f64, 1e6 / sample_rate)).collect())
+            let period = 1e6 / stated_imu_rate.unwrap_or(2000.0);
+            let grid = |packets: Vec<(i64, usize)>| timing::reading_grid(&packets, stated_imu_rate)
+                .unwrap_or_else(|| packets.iter().map(|p| (p.0 as f64, period)).collect())
                 .into_iter();
             let mut attitude_grid = grid(attitude);
             let mut raw_grid = grid(raw);

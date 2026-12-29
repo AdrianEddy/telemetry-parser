@@ -35,15 +35,22 @@ const GRID_HALF_WINDOW: usize = 25;
 /// follows the wander. A packet that arrives a whole packet early or late
 /// means readings were lost; a frame that has no packet between it and the
 /// next leaves the same gap. Both split the grid so no fit spans missing
-/// readings, and a sparse packet is timed at the stated 1 kHz period itself.
-pub(super) fn reading_grid(packets: &[(i64, usize)], sample_rate: f64) -> Option<Vec<(f64, f64)>> {
+/// readings, and a packet alone in its run is timed at the period itself: the
+/// stated one, or, for a clip that states none (the Osmo 360 II's single-lens
+/// recordings with RockSteady), the packets' typical (median) one.
+pub(super) fn reading_grid(packets: &[(i64, usize)], stated_rate: Option<f64>) -> Option<Vec<(f64, f64)>> {
     if packets.len() < 2 {
         return None;
     }
-    let period = 1e6 / sample_rate.max(1.0);
-    if !period.is_finite() || period <= 0.0 {
-        return None;
-    }
+    let measured = || {
+        let mut periods: Vec<f64> = packets.windows(2)
+            .filter(|w| w[0].1 > 0 && w[1].0 > w[0].0)
+            .map(|w| (w[1].0 - w[0].0) as f64 / w[0].1 as f64)
+            .collect();
+        let mid = periods.len() / 2;
+        (!periods.is_empty()).then(|| *periods.select_nth_unstable_by(mid, f64::total_cmp).1)
+    };
+    let period = stated_rate.map(|rate| 1e6 / rate).or_else(measured)?;
 
     let mut grid = Vec::with_capacity(packets.len());
     let mut start = 0;
@@ -326,14 +333,14 @@ mod tests {
     #[test]
     fn sparse_packets_keep_their_own_reading_period() {
         let packets = [(0, 20), (40_000, 20), (80_000, 20)];
-        let grid = reading_grid(&packets, 1000.0).unwrap();
+        let grid = reading_grid(&packets, Some(1000.0)).unwrap();
         assert_eq!(grid, vec![(0.0, 1000.0), (40_000.0, 1000.0), (80_000.0, 1000.0)]);
     }
 
     #[test]
     fn consecutive_packets_keep_the_fitted_reading_period() {
         let packets = [(0, 20), (19_900, 20), (39_800, 20)];
-        let grid = reading_grid(&packets, 1000.0).unwrap();
+        let grid = reading_grid(&packets, Some(1000.0)).unwrap();
         assert_eq!(grid.len(), 3);
         assert!((grid[0].1 - 995.0).abs() < 0.01);
         assert!((grid[1].1 - 995.0).abs() < 0.01);
@@ -341,9 +348,16 @@ mod tests {
     }
 
     #[test]
+    fn packets_without_a_stated_rate_are_timed_by_their_own() {
+        let packets = [(0, 20), (19_900, 20), (39_800, 20)];
+        let grid = reading_grid(&packets, None).unwrap();
+        assert!(grid.iter().all(|g| (g.1 - 995.0).abs() < 0.01), "{grid:?}");
+    }
+
+    #[test]
     fn packet_gap_splits_the_grid() {
         let packets = [(0, 20), (19_900, 20), (60_000, 20), (79_900, 20)];
-        let grid = reading_grid(&packets, 1000.0).unwrap();
+        let grid = reading_grid(&packets, Some(1000.0)).unwrap();
         assert_eq!(grid.len(), 4);
         assert!((grid[1].1 - 995.0).abs() < 0.01);
         assert!((grid[2].1 - 995.0).abs() < 0.01);
