@@ -205,7 +205,60 @@ message FrameMetadata {
     // Empty when GPS is disabled, unavailable, or simply hasn't ticked during
     // this frame's interval — most video frames at typical 1 Hz GPS rates carry
     // no entries.
-    repeated GPSData        gps         = 22;
+    repeated GPSData           gps                        = 22;
+
+    // Optical focus breathing of this frame. See LensBreathingData for units,
+    // sign convention, calibration reference, and multi-sample rolling-shutter
+    // timing. Empty when lens breathing data is unavailable.
+    //
+    // A single entry applies uniformly to the entire frame (sample_timestamp_us
+    // may be omitted). Multiple entries describe instantaneous focus breathing
+    // changes during rolling-shutter readout (each entry must carry
+    // sample_timestamp_us on the camera clock, covering at minimum
+    // [start_timestamp_us - exposure_time_us, end_timestamp_us] plus one or two
+    // guard samples on each side).
+    repeated LensBreathingData lens_breathing             = 23;
+
+    // Relative image magnification already applied by the camera's own
+    // in-camera focus breathing compensation, compared with its magnification
+    // at the same reference focus and the SAME optical zoom setting as
+    // LensBreathingData.focal_scale.
+    //
+    // This is an IMAGE magnification ratio (dimensionless, finite, positive),
+    // NOT a crop-width ratio:
+    //
+    //     in_camera_breathing_scale = breathing_crop_width(ref_focus, zoom)
+    //                               / breathing_crop_width(cur_focus, zoom)
+    //
+    // with all unrelated cropping (EIS, lens correction, digital zoom, aspect
+    // crop) held fixed. The fixed safety margin kept at reference focus when
+    // in-camera compensation is enabled stays in the base crop geometry; this
+    // field isolates only the focus-dependent component.
+    //
+    // 1.0 at the reference focus. Perfect in-camera compensation satisfies
+    //
+    //     focal_scale · in_camera_breathing_scale = 1.0
+    //
+    // Example (40 mm lens whose picture is 1.6% larger at close focus than at
+    // far focus, with full in-camera compensation active):
+    //   - Far focus   (camera crops 1.016×): focal_scale = 1.000, in_camera_breathing_scale = 1.000
+    //   - Close focus (camera crops 1.000×): focal_scale = 1.016, in_camera_breathing_scale = 0.98425197
+    //
+    // If the lens makes the picture 1.6% larger and the camera exactly cancels
+    // it, write 0.98425197, because the camera makes the picture smaller by the
+    // reciprocal factor relative to its reference-focus crop.
+    //
+    // The reported crop_x/crop_y/crop_width/crop_height and base
+    // camera_intrinsic_matrix MUST already include the camera's actual crop.
+    // Consumers do not multiply a capture-area-derived projection by this field
+    // again; they use it to separate in-camera breathing compensation from
+    // intentional zoom so post-compensation avoids double-cropping.
+    //
+    // Omit when no in-camera breathing compensation was applied (default 1.0).
+    // When in-camera compensation is active, set this field on EVERY frame
+    // carrying lens_breathing — omitting it on a frame is treated as 1.0
+    // (uncompensated) for that frame. Ignored when lens_breathing is empty.
+    optional float             in_camera_breathing_scale  = 24;
 }
 
 // Per-frame lens information: intrinsic matrix, focal length, distortion model.
@@ -253,6 +306,13 @@ message LensData {
     // anything that needs physical-lens reasoning (e.g. GenericPolynomial
     // normalization, FOV calculation, sensor geometry). When a producer sets both,
     // they MUST be self-consistent under the formula above.
+    //
+    // FOCUS BREATHING: when FrameMetadata.lens_breathing is populated, BOTH
+    // focal_length_mm and camera_intrinsic_matrix represent the base (unbreathed)
+    // optical projection — they MUST EXCLUDE LensBreathingData.focal_scale, while
+    // still reflecting the actual sensor crop (including any in-camera breathing
+    // compensation crop). The consumer multiplies fx and fy by focal_scale to
+    // obtain the effective focused projection.
     optional float focal_length_mm   = 2;
     optional float f_number          = 3; // Lens aperture number. E.g. 2.8
     optional float focus_distance_mm = 4; // Focal plane distance in millimeters
@@ -775,4 +835,61 @@ message GPSData {
     optional float velocity_east_mps  = 13;
     optional float velocity_north_mps = 14;
     optional float velocity_up_mps    = 15;
+}
+
+// Per-sample optical focus breathing measurement.
+//
+// Describes the focus-induced change in image magnification (effective focal
+// length) of the lens itself, independent of electronic cropping and in-camera
+// breathing compensation.
+//
+// PROJECTION CONTRACT:
+//   Neither LensData.focal_length_mm nor LensData.camera_intrinsic_matrix (fx, fy)
+//   includes focal_scale. The effective projection of the lens at this sample is:
+//
+//       fx_effective = fx_base · focal_scale
+//       fy_effective = fy_base · focal_scale
+//
+//   with principal point (cx, cy) and normalized distortion coefficients unchanged.
+//   For GenericPolynomial and other normalized distortion models, factor uniform
+//   focus magnification out into focal_scale rather than encoding it twice in the
+//   polynomial's linear term c₀ and focal_scale.
+//
+// SINGLE-ENTRY VS MULTI-SAMPLE:
+//   - Single entry in FrameMetadata.lens_breathing: applies uniformly to the
+//     entire frame. sample_timestamp_us may be omitted (and even if set, a
+//     single-entry frame stays uniform rather than synthesizing intra-frame
+//     motion from neighboring frames).
+//   - Multiple entries in FrameMetadata.lens_breathing: instantaneous optical
+//     magnification samples on the camera clock (same clock as
+//     FrameMetadata.start_timestamp_us). Every entry MUST set
+//     sample_timestamp_us. Samples should cover each row's exposure window —
+//     at minimum [start_timestamp_us - exposure_time_us, end_timestamp_us] plus
+//     one or two guard samples on each side (adjacent frames may repeat guards).
+//     Consumers integrate piecewise-linearly over each row's exposure window
+//     [t_read(row) - exposure, t_read(row)] (or evaluate at t_read when no
+//     exposure is given; see EXPOSURE PRECEDENCE on FrameMetadata).
+message LensBreathingData {
+    // Camera-clock timestamp of this instantaneous measurement, in microseconds
+    // (same clock as FrameMetadata.start_timestamp_us). Optional for a single
+    // uniform entry per frame; required on every entry when multiple entries
+    // are present.
+    optional double sample_timestamp_us = 1;
+
+    // Optical image magnification caused by focusing, relative to the lens's
+    // reference focus at the SAME optical zoom setting. Dimensionless, finite,
+    // and strictly positive.
+    //
+    // Use infinity / far focus as the reference focus when available; otherwise
+    // use the fixed reference focus at which focal_length_mm and the base
+    // intrinsic matrix are calibrated.
+    //
+    //   - 1.0   = reference focus (no breathing relative to reference)
+    //   - 1.016 = picture is 1.6% larger / effective focal length is 1.6% longer
+    //   - < 1.0 = picture is smaller / FOV is wider than at reference focus
+    //
+    // Excludes all electronic cropping, including the camera's own breathing
+    // compensation (which is reported separately via
+    // FrameMetadata.in_camera_breathing_scale and the capture crop).
+    float focal_scale = 2;
 }

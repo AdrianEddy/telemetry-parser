@@ -362,6 +362,17 @@ pub struct FrameMetadata {
     /// no entries.
     #[prost(message, repeated, tag = "22")]
     pub gps: ::prost::alloc::vec::Vec<GpsData>,
+    /// Optical focus breathing of this frame. Empty when unavailable.
+    /// A single entry applies uniformly to the entire frame; multiple entries
+    /// describe instantaneous changes during rolling-shutter readout.
+    #[prost(message, repeated, tag = "23")]
+    pub lens_breathing: ::prost::alloc::vec::Vec<LensBreathingData>,
+    /// Relative image magnification already applied by the camera's own
+    /// in-camera focus breathing compensation, compared with its magnification
+    /// at the reference focus and the same zoom setting. Perfect compensation
+    /// satisfies `focal_scale * in_camera_breathing_scale == 1.0`.
+    #[prost(float, optional, tag = "24")]
+    pub in_camera_breathing_scale: ::core::option::Option<f32>,
 }
 /// Per-frame lens information: intrinsic matrix, focal length, distortion model.
 ///
@@ -1092,4 +1103,21 @@ pub mod gps_data {
             }
         }
     }
+}
+/// Per-sample optical focus breathing measurement.
+#[derive(::serde::Serialize, ::serde::Deserialize, Clone, Copy, PartialEq, ::prost::Message)]
+#[serde(default)]
+pub struct LensBreathingData {
+    /// Camera-clock timestamp of this instantaneous measurement, in microseconds
+    /// (same clock as FrameMetadata.start_timestamp_us). Optional for a single
+    /// uniform entry per frame; required on every entry when multiple entries
+    /// are present.
+    #[prost(double, optional, tag = "1")]
+    pub sample_timestamp_us: ::core::option::Option<f64>,
+    /// Optical image magnification caused by focusing, relative to the lens's
+    /// reference focus at the same optical zoom setting. Dimensionless, finite,
+    /// and strictly positive. 1.0 at reference focus; 1.016 means 1.6% larger
+    /// picture / longer effective focal length.
+    #[prost(float, tag = "2")]
+    pub focal_scale: f32,
 }

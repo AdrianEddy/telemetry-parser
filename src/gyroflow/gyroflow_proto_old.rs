@@ -355,6 +355,8 @@ impl From<FrameMetadata> for pb::FrameMetadata {
             ibis: f.ibis.into_iter().map(Into::into).collect(),
             eis: f.eis.into_iter().map(Into::into).collect(),
             gps: ::prost::alloc::vec::Vec::new(),
+            lens_breathing: ::prost::alloc::vec::Vec::new(),
+            in_camera_breathing_scale: None,
         }
     }
 }
