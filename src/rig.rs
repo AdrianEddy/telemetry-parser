@@ -87,6 +87,18 @@ pub enum VendorFacts {
     #[default]
     None,
     Insta360(Insta360Facts),
+    Dji(DjiFacts),
+}
+
+/// What a DJI 360 clip states beside its calibration slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DjiFacts {
+    /// `StreamMeta.extri_lens_mode`: what accessory the camera recorded its
+    /// lenses as wearing (`0` = none, `1` = lens guards / protectors, `2` =
+    /// underwater dive case). Preserved even when the file's corresponding
+    /// housing calibration slots are empty placeholders, so downstream can
+    /// synthesize the dome-folded protector calibration.
+    pub extri_lens_mode: i32,
 }
 
 /// What an Insta360 clip states beside its calibration strings.

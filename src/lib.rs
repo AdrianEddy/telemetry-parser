@@ -34,6 +34,8 @@ pub mod util;
 pub mod filesystem;
 mod mxf;
 
+pub use dji::probe_color_mode as probe_dji_color_mode;
+
 use std::io::*;
 use std::sync::{ Arc, atomic::AtomicBool };
 use std::collections::HashSet;
