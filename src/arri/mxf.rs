@@ -112,6 +112,7 @@ impl ArriRaw {
             Ok(())
         };
         if let Err(e) = read() {
+            if e.kind() == ErrorKind::Interrupted { return Err(e); }
             log::warn!("ARRI: the file can't be read after {} frames, which are kept: {e}", samples.len() - 1);
         }
         if without_values > 0 {

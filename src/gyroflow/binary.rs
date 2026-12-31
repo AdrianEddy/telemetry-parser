@@ -490,7 +490,6 @@ impl GyroflowProtobuf {
         // timing known
         let mut untimed = Vec::new();
 
-        let cancel_flag2 = cancel_flag.clone();
         let ctx = util::get_metadata_track_samples(stream, size, true, |info: SampleInfo, data: &[u8], file_position: u64, video_md: Option<&VideoMetadata>| {
             if size > 0 {
                 progress_cb(file_position as f64 / size as f64);
@@ -505,7 +504,7 @@ impl GyroflowProtobuf {
                     Err(e) => {
                         log::error!("Failed to parse legacy protobuf: {e:?}");
                         log::error!("Data: {}", pretty_hex::pretty_hex(&data));
-                        return;
+                        return ControlFlow::Continue(());
                     }
                 }
             } else {
@@ -520,7 +519,7 @@ impl GyroflowProtobuf {
                             Err(_) => {
                                 log::error!("Failed to parse protobuf: {e:?}");
                                 log::error!("Data: {}", pretty_hex::pretty_hex(&data));
-                                return;
+                                return ControlFlow::Continue(());
                             }
                         }
                     }
@@ -535,7 +534,7 @@ impl GyroflowProtobuf {
 
             let Some(frame) = parsed.frame else {
                 pending = Some((info, tag_map));
-                return;
+                return ControlFlow::Continue(());
             };
 
             // The sample is numbered by the frame it describes, like the JSONL reader below numbers it. A message's
@@ -549,9 +548,7 @@ impl GyroflowProtobuf {
                 None => untimed.push((info, frame, tag_map)),
             }
 
-            if options.probe_only {
-                cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            util::enough_when(options.probe_only)
         }, cancel_flag)?;
 
         if !untimed.is_empty() {
@@ -616,7 +613,7 @@ impl GyroflowProtobuf {
     fn parse_jsonl<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         stream.seek(SeekFrom::Start(0))?;
 
-        let samples = self.parse_messages(proto_json::MessageReader::new(BufReader::with_capacity(256 * 1024, stream)), progress_cb, cancel_flag, options);
+        let samples = self.parse_messages(proto_json::MessageReader::new(BufReader::with_capacity(256 * 1024, stream)), progress_cb, cancel_flag, options)?;
         if samples.is_empty() {
             log::error!("No Gyroflow protobuf frames in the JSONL stream. The file must hold one complete JSON message per line — pretty-printed JSON spanning multiple lines is not JSONL.");
         }
@@ -628,7 +625,7 @@ impl GyroflowProtobuf {
     /// and, for the SIGMA fp, its gyro record) under `FrameMetadata`.
     fn parse_dng_sequence<T: Read + Seek, F: Fn(f64)>(&mut self, path: &str, stream: &mut T, size: u64, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         let (messages, mut raw) = super::cdng::read_sequence(stream, size, path, |p| progress_cb(p * 0.5), &cancel_flag, options.probe_only)?;
-        let mut samples = self.parse_messages(messages, |p| progress_cb(0.5 + p * 0.5), cancel_flag, options.clone());
+        let mut samples = self.parse_messages(messages, |p| progress_cb(0.5 + p * 0.5), cancel_flag, options.clone())?;
         let frame = self.clip().map(|c| (c.frame_width, c.frame_height));
         // The samples are numbered by the frame they describe, which is the frame's position in the sequence
         for sample in &mut samples {
@@ -655,7 +652,7 @@ impl GyroflowProtobuf {
     /// the decoded `Main` — header, per-frame tags, lens profile — is the
     /// shared code path; only the source of the messages and of `SampleInfo`
     /// differs.
-    fn parse_messages<I: IntoIterator<Item = gyroflow_proto::Main>, F: Fn(f64)>(&mut self, messages: I, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Vec<SampleInfo> {
+    fn parse_messages<I: IntoIterator<Item = gyroflow_proto::Main>, F: Fn(f64)>(&mut self, messages: I, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         let mut samples = Vec::new();
         // A message that carries only the header — the natural first line of the
         // stream — has no frame to hang its tags on, so they ride along on the
@@ -665,7 +662,7 @@ impl GyroflowProtobuf {
         let mut frame_index: Option<FrameIndex> = None;
 
         for parsed in messages {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
 
             let mut tag_map = pending_tag_map.take().unwrap_or_default();
 
@@ -734,7 +731,7 @@ impl GyroflowProtobuf {
             }
         }
 
-        samples
+        Ok(samples)
     }
 
     /// Emits the lens profile once per clip: the header's `lens_profile` field
@@ -1704,7 +1701,7 @@ mod tests {
     /// The IBIS and OIS sample times (frame-relative, µs) of every parsed frame
     fn stabilizer_times(messages: Vec<gyroflow_proto::Main>) -> Vec<(Vec<i32>, Vec<i32>)> {
         let mut parser = GyroflowProtobuf { vendor: "Gyroflow".into(), imu_orientation: "XYZ".into(), ..Default::default() };
-        let samples = parser.parse_messages(messages, |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default());
+        let samples = parser.parse_messages(messages, |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default()).unwrap();
         samples.iter().map(|s| {
             let map = s.tag_map.as_ref().unwrap();
             let times = |group: GroupId| map.get(&group).and_then(|g| g.get_t(TagId::Data) as Option<&Vec<TimeVector3<i32>>>).map(|v| v.iter().map(|x| x.t).collect()).unwrap_or_default();
@@ -1759,7 +1756,7 @@ mod tests {
 
     fn parse_one(msg: gyroflow_proto::Main) -> GroupedTagMap {
         let mut parser = GyroflowProtobuf { vendor: "Gyroflow".into(), imu_orientation: "XYZ".into(), ..Default::default() };
-        let samples = parser.parse_messages(vec![msg], |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default());
+        let samples = parser.parse_messages(vec![msg], |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default()).unwrap();
         samples.into_iter().next().unwrap().tag_map.unwrap()
     }
 

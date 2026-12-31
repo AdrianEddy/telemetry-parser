@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::*;
-use std::sync::{ Arc, atomic::{ AtomicBool, Ordering } };
+use std::sync::{ Arc, atomic::AtomicBool };
 use byteorder::{ ReadBytesExt, BigEndian };
 
 use crate::*;
@@ -116,9 +116,7 @@ where P: Fn(&[u8], &crate::InputOptions, &mut GroupedTagMap) -> Result<()>, K: F
                 ..Default::default()
             });
 
-            if options.probe_only {
-                cancel_flag.store(true, Ordering::Relaxed);
-            }
+            if options.probe_only { break; }
         }
     }
 

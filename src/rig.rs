@@ -4,6 +4,8 @@
 //! What a multi-camera body's pictures mean geometrically, normalised out of a
 //! vendor's own calibration block into the shared descriptors.
 
+use std::io::{ErrorKind, Read, Result, Seek, SeekFrom};
+
 use serde::{Deserialize, Serialize};
 
 pub use video_types::geometry;
@@ -12,6 +14,97 @@ use geometry::{BlendMode, Projection, ProjectionKind};
 
 pub use crate::insta360::extra_info::OffsetState;
 pub use crate::insta360::extra_info::extra_metadata::{CoolingShellAlgoDetectedState, CoolingShellSelectedState};
+
+/// The extensions, in lower case, only 360 cameras give their files: GoPro's MAX and MAX2, Insta360's and DJI's bodies.
+/// The others write their rigs into an ordinary `.mp4`, and DJI's proxies are `.lrf` whatever the camera is.
+pub const EXTENSIONS: [&str; 3] = ["360", "insv", "osv"];
+
+/// Whether `handler`, the handler name of a track, is the one a camera that can state a rig writes its telemetry under:
+/// DJI's and GoPro's. The name may be padded, and start with its length as QuickTime writes one.
+///
+/// Such a file isn't of a 360 camera by that alone: a drone and a HERO write their tracks under the same names.
+#[must_use]
+pub fn is_telemetry_handler(handler: &str) -> bool {
+    matches!(handler.trim_matches(|c: char| c.is_whitespace() || c.is_control()), "CAM meta" | "DJI meta" | "GoPro MET")
+}
+
+/// The most boxes [`is_stated`] looks at. The files it is for have fewer than a hundred down to their tracks' handlers.
+const MAX_BOXES: usize = 1024;
+/// The most bytes [`is_stated`] reads of a box. A handler has under a hundred, KanDao's `kfix` under 2 KB.
+const MAX_BOX: u64 = 64 << 10;
+
+/// Whether the file was written by a camera that can state a rig, by what a parse recognises such a file by: a DJI or
+/// GoPro telemetry track ([`is_telemetry_handler`]), Insta360's trailer, a Vuze's boxes or a QooCam EGO's name.
+///
+/// It takes the end of the file and the headers of its boxes, not its samples, so a host can ask before it pays for a
+/// parse. `true` says that a parse may find a rig, `false` that none will. An error is the stream's: a file that is no
+/// MP4, or a damaged one, states nothing.
+pub fn is_stated<T: Read + Seek>(stream: &mut T, size: u64) -> Result<bool> {
+    let mut footer = [0u8; crate::insta360::MAGIC.len()];
+    if size >= footer.len() as u64 {
+        stream.seek(SeekFrom::Start(size - footer.len() as u64))?;
+        stream.read_exact(&mut footer)?;
+        if footer == crate::insta360::MAGIC {
+            return Ok(true);
+        }
+    }
+    let mut boxes_left = MAX_BOXES;
+    is_stated_among(stream, 0..size, b"", &mut boxes_left)
+}
+
+/// [`is_stated`] of the boxes that fill `range`, the data of the box `parent` (of the file when it is empty).
+fn is_stated_among<T: Read + Seek>(stream: &mut T, range: std::ops::Range<u64>, parent: &[u8], boxes_left: &mut usize) -> Result<bool> {
+    let mut at = range.start;
+    let mut vuze = [false; crate::vuze::BOXES.len()];
+    while at < range.end && *boxes_left > 0 {
+        *boxes_left -= 1;
+        stream.seek(SeekFrom::Start(at))?;
+        let (name, size, header) = match crate::util::read_box(stream) {
+            Ok((name, _, size, header)) => (name.to_be_bytes(), size, header as u64),
+            Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) => break,
+            Err(e) => return Err(e),
+        };
+        // A box of size 0 is the last one, up to the end of the one it is in
+        let end = if size == 0 { range.end } else { at + size };
+        if end > range.end { break; }
+        let data = at + header..end;
+        let stated = match (parent, &name) {
+            (b"", b"moov") | (b"moov", b"trak" | b"udta") | (b"trak", b"mdia") => is_stated_among(stream, data, &name, boxes_left)?,
+            (b"mdia", b"hdlr") if data.end - data.start <= MAX_BOX => {
+                let handler = crate::util::read_data(stream, data.end - data.start)?;
+                // After its version and flags, a predefined value, its type and 12 reserved bytes
+                handler.get(24..).is_some_and(|name| is_telemetry_handler(&String::from_utf8_lossy(name)))
+            }
+            (b"", b"kfix") if data.end - data.start <= MAX_BOX => {
+                crate::kandao::QoocamEgo::wrote(&crate::util::read_data(stream, data.end - data.start)?)
+            }
+            (b"udta", name) => {
+                if let Some(i) = crate::vuze::BOXES.iter().position(|b| *b == name) { vuze[i] = true; }
+                vuze.iter().all(|found| *found)
+            }
+            // The index is before the fragments, of which there can be thousands
+            (b"", b"moof") => break,
+            _ => false,
+        };
+        if stated { return Ok(true); }
+        at = end;
+    }
+    Ok(false)
+}
+
+/// The other file of a rig that records a lens per file, as its camera names it, from the path of one of them
+/// (separated by `/` or `\`): a GoPro Fusion's `…GFRNT/GPFR####.MP4` and `…GBACK/GPBK####.MP4`, an Insta360 body's
+/// `VID_<date>_<time>_00_<seq>.insv` and `…_10_<seq>.insv`. The hint's role is the other file's.
+///
+/// It is the name [`CameraRig::siblings`] states once a file is read, for a host that lists the pair as one clip before
+/// it reads either. A name only: an Insta360 body that writes both lenses into one file calls it `_00_` too, and has no
+/// other.
+#[must_use]
+pub fn partner_by_name(path: &str) -> Option<SiblingHint> {
+    let mut parts = path.rsplit(['/', '\\']);
+    let (name, folder) = (parts.next()?, parts.next());
+    crate::gopro::fusion::partner_by_name(folder, name).or_else(|| crate::insta360::rig::partner_by_name(name))
+}
 
 /// A vendor's stated frame readout as the shared descriptor's [`geometry::Readout`].
 ///
@@ -212,3 +305,7 @@ pub enum SiblingDir {
     /// A path relative to that file's directory.
     Relative(String),
 }
+
+#[cfg(test)]
+#[path = "rig_tests.rs"]
+mod tests;

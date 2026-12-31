@@ -56,7 +56,7 @@ impl Nikon {
             if size == 0 || typ == 0 { break; }
             let org_pos = stream.stream_position()?;
 
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
 
             if typ == fourcc("moov") || typ == fourcc("udta") {
                 continue; // go inside these boxes
@@ -97,7 +97,7 @@ impl Nikon {
                     samples.push(info);
                 }
             }
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         }, cancel_flag)?;
 
         if samples.is_empty() && !first_map.is_empty() {

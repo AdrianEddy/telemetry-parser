@@ -46,7 +46,7 @@ impl Cooke {
         stream.read_to_string(&mut all_data)?;
 
         let mut lmf = LensMetadata::default();
-        read_records(&all_data, &cancel_flag, |record| lmf.add(record, &options));
+        read_records(&all_data, &cancel_flag, |record| lmf.add(record, &options))?;
         Ok(lmf.into_samples(&options))
     }
 }
@@ -61,11 +61,11 @@ type Record = serde_json::Map<String, serde_json::Value>;
 /// events of a document in memory, about 40 times the size of its text, so such a file is handed to it in pieces, see [`record_pieces`].
 ///
 /// libyaml can't carry on after a syntax error, so a document that isn't valid YAML is reported, and reading resumes at the next one
-fn read_records(text: &str, cancel_flag: &AtomicBool, mut f: impl FnMut(Record)) {
+fn read_records(text: &str, cancel_flag: &AtomicBool, mut f: impl FnMut(Record)) -> Result<()> {
     for piece in record_pieces(text) {
         let mut start = piece.start;
         loop {
-            if cancel_flag.load(Relaxed) { return; }
+            util::check_cancelled(cancel_flag)?;
             let rest = &text[start..piece.end];
             let Err(e) = read_documents(rest, cancel_flag, &mut f) else { break };
 
@@ -79,8 +79,10 @@ fn read_records(text: &str, cancel_flag: &AtomicBool, mut f: impl FnMut(Record))
             }
         }
     }
+    util::check_cancelled(cancel_flag)
 }
 
+/// The records of the documents of `text`, up to one that isn't valid YAML, or until cancelled
 fn read_documents(text: &str, cancel_flag: &AtomicBool, f: &mut impl FnMut(Record)) -> std::result::Result<(), serde_yaml::Error> {
     for document in serde_yaml::Deserializer::from_str(text) {
         if cancel_flag.load(Relaxed) { break; }

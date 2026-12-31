@@ -8,7 +8,7 @@ mod rig_v1_coefficients;
 pub(crate) mod offset_v8;
 
 use std::io::*;
-use std::sync::{ Arc, atomic::AtomicBool, atomic::Ordering::Relaxed };
+use std::sync::{ Arc, atomic::AtomicBool };
 use byteorder::{ ReadBytesExt, LittleEndian };
 use std::collections::BTreeMap;
 
@@ -169,7 +169,7 @@ impl Insta360 {
                     // in. The descriptor, where one exists, says nothing the
                     // table did not.
                     for (id, (offset, record_size, format)) in &offsets {
-                        if cancel_flag.load(Relaxed) { break; }
+                        check_cancelled(&cancel_flag)?;
                         if size > 0 {
                             progress_cb(stream.stream_position()? as f64 / size as f64);
                         }
@@ -199,7 +199,7 @@ impl Insta360 {
                 }
                 stream.seek(SeekFrom::End(-offset))?;
 
-                if cancel_flag.load(Relaxed) { break; }
+                check_cancelled(&cancel_flag)?;
                 if size > 0 {
                     progress_cb(stream.stream_position()? as f64 / size as f64);
                 }

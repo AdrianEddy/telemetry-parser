@@ -124,8 +124,6 @@ impl Xtra {
         // The video's frame rate as the track's reader gives it, for a clip without the clip metadata
         let mut video_fps = None;
 
-        let cancel_flag2 = cancel_flag.clone();
-
         macro_rules! handle_parsed {
             ($info:ident, $parsed:expr, $field:tt) => {
                 let mut tag_map = GroupedTagMap::new();
@@ -207,10 +205,6 @@ impl Xtra {
                 $info.tag_map = Some(tag_map);
 
                 samples.push($info);
-
-                if options.probe_only {
-                    cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
             };
         }
 
@@ -252,6 +246,7 @@ impl Xtra {
                 video_fps = video_md.map(|v| v.fps).filter(|fps| *fps > 0.0);
             }
             handle_sample!(info, data);
+            util::enough_when(options.probe_only && !samples.is_empty())
         }, cancel_flag)?;
 
         // The frames are timed at the frame rates the clip metadata states: the video's, and the sensor's, the rate of the

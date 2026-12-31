@@ -13,6 +13,7 @@
 // writing one needs libavformat, so injecting is `gyroflow_proto_inject`.
 
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::path::{ Path, PathBuf };
 use std::sync::{ Arc, atomic::AtomicBool };
 
@@ -169,6 +170,7 @@ fn load_mp4(input: &Path) -> std::io::Result<Vec<proto::Main>> {
                 Some(main) => out.push(main),
                 None => skipped += 1,
             }
+            ControlFlow::Continue(())
         },
         Arc::new(AtomicBool::new(false)),
     )?;

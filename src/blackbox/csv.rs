@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::rc::*;
 use std::io::*;
-use std::sync::{ Arc, atomic::AtomicBool, atomic::Ordering::Relaxed };
+use std::sync::{ Arc, atomic::AtomicBool };
 
 use crate::tags_impl::*;
 use crate::*;
@@ -22,7 +22,7 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
         .trim(csv::Trim::All)
         .from_reader(stream);
     for row in csv.records() {
-        if cancel_flag.load(Relaxed) { break; }
+        util::check_cancelled(&cancel_flag)?;
 
         let row = row?;
         if row.len() == 2 {

@@ -1,6 +1,6 @@
 [package]
 name = "telemetry-parser"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["Adrian <adrian.eddy@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"

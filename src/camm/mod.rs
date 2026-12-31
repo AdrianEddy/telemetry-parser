@@ -161,6 +161,7 @@ impl Camm {
                     }
                 });
             }
+            ControlFlow::Continue(())
         }, cancel_flag)?;
 
         let mut map = GroupedTagMap::new();

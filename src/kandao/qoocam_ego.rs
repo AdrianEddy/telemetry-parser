@@ -21,7 +21,14 @@ enum Value {
     Json(serde_json::Value),
 }
 
+/// The camera's name as its files state it, in the `kfix` box after the index
+const NAME: &[u8] = b"QooCam EGO";
+
 impl QoocamEgo {
+    /// Whether `kfix`, the data of a file's box of that name, is this camera's
+    pub(crate) fn wrote(kfix: &[u8]) -> bool {
+        memmem::find(kfix, NAME).is_some()
+    }
     pub fn camera_type(&self) -> String {
         "KanDao".to_owned()
     }
@@ -39,7 +46,7 @@ impl QoocamEgo {
     }
 
     pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], _filepath: P, _options: &crate::InputOptions) -> Option<Self> {
-        if memmem::find(buffer, b"QooCam EGO").is_some() {
+        if memmem::find(buffer, NAME).is_some() {
             return Some(Self { model: Some("QooCam EGO".into()) });
         }
         if memmem::find(buffer, b"QooCam 3 Ultra").is_some() {
@@ -149,7 +156,7 @@ impl QoocamEgo {
             if size == 0 || typ == 0 { break; }
             let org_pos = stream.stream_position()?;
 
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
 
             if typ == fourcc("kfix") { // Fixed metadata
                 let md = Self::parse_data(stream, size - header_size as u64)?;

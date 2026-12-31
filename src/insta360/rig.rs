@@ -688,6 +688,13 @@ pub(crate) fn sibling_of_own_name(name: &str) -> Option<SiblingHint> {
     }
 }
 
+/// The other file of a two-file body by the name alone, before either file is read: only the container such a body
+/// writes counts. A ONE R's `PRO_VID_<date>_<time>_10_053.mp4` is a one-lens clip, and a numbered output of any program
+/// can read `out_10_001.mp4`.
+pub(crate) fn partner_by_name(name: &str) -> Option<SiblingHint> {
+    (crate::filesystem::get_extension(name) == "insv").then(|| sibling_of_own_name(name))?
+}
+
 /// `name` with its lens field set to lens `other`'s, as that member's hint.
 fn partner(name: &str, other: u32) -> Option<SiblingHint> {
     let (mut parts, lens_field) = name_parts(name)?;

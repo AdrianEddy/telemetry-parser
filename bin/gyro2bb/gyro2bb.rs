@@ -42,7 +42,7 @@ fn main() {
     let mut i = 0;
     println!("Detected camera: {} {}", input.camera_type(), input.camera_model().unwrap_or(&"".into()));
 
-    let samples = input.samples.as_ref().unwrap();
+    let samples = &input.samples;
 
     if opts.dump {
         for info in samples {

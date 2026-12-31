@@ -11,7 +11,7 @@
 //! Each source's values are taken to the same tags (`Frame`, `Clip`).
 
 use std::io::*;
-use std::sync::{ Arc, atomic::{ AtomicBool, Ordering::Relaxed } };
+use std::sync::{ Arc, atomic::{ AtomicBool } };
 
 use crate::tags_impl::*;
 use crate::*;
@@ -380,7 +380,7 @@ impl ArriRaw {
         samples.push(self.clip_sample(clip, None, fps, &options));
         let fps = timing_fps(fps);
         for (index, path) in paths.iter().enumerate() {
-            if cancel_flag.load(Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
             progress_cb(index as f64 / paths.len() as f64);
             // The frame picked is the one in `stream`, its header read above
             if index > 0 && let Err(e) = Self::read_header(path, &mut header) {

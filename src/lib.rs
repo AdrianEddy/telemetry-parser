@@ -37,6 +37,7 @@ mod mxf;
 pub use dji::probe_color_mode as probe_dji_color_mode;
 
 use std::io::*;
+use std::ops::ControlFlow;
 use std::sync::{ Arc, atomic::AtomicBool };
 use std::collections::HashSet;
 use util::*;
@@ -70,7 +71,7 @@ macro_rules! impl_formats {
         }
         pub struct Input {
             inner: SupportedFormats,
-            pub samples: Option<Vec<SampleInfo>>,
+            pub samples: Vec<SampleInfo>,
             /// The file's segment table, `Err` with why it can't be used when the file has one that isn't valid for it
             segment_table: Option<segment_table::Found>,
             /// Whether the readings are at the frames of the table's segments (`readings_at_table_frames`)
@@ -80,6 +81,9 @@ macro_rules! impl_formats {
             pub fn from_stream<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>) -> Result<Input> {
                 Self::from_stream_with_options(stream, size, filepath, progress_cb, cancel_flag, InputOptions::default())
             }
+            /// Reads the telemetry of the file. An error for one of no format a parser reads, for one its parser can't read,
+            /// and, of kind [`ErrorKind::Interrupted`], once `cancel_flag` is set. The flag is only read: it's the
+            /// caller's alone to set, also when the parse ends early by itself (`InputOptions::probe_only`)
             pub fn from_stream_with_options<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
                 let read_mb = if size > 100u64*1024*1024*1024 { // If file is greater than 100 GB, read 500 MB header/footer
                     500
@@ -110,8 +114,15 @@ macro_rules! impl_formats {
                             // The file's two ends read for detecting its format, up to 2 × 500 MB, aren't kept for its parse
                             drop(buf);
                             let probe_only = options.probe_only;
+                            // Not every parser looks at the flag, so it's looked at once more after them
+                            let samples = x.parse(stream, size, progress_cb, cancel_flag.clone(), options)
+                                .and_then(|samples| util::check_cancelled(&cancel_flag).map(|()| samples))
+                                .map_err(|e| match e.kind() {
+                                    ErrorKind::Interrupted => e,
+                                    kind => Error::new(kind, format!("Failed to parse {} as {}: {e}", filepath.as_ref().display(), stringify!($name))),
+                                })?;
                             let mut input = Input {
-                                samples: x.parse(stream, size, progress_cb, cancel_flag, options).map_err(|e| log::error!("Failed to parse {} as {}: {e}", filepath.as_ref().display(), stringify!($name))).ok(),
+                                samples,
                                 inner: SupportedFormats::$name(x),
                                 segment_table: None,
                                 readings_at_table_frames: true,
@@ -265,3 +276,8 @@ impl_formats! {
     Freefly   => freefly::Freefly,
     Zcam      => zcam::Zcam,
 }
+
+#[cfg(test)]
+mod parse_tests;
+#[cfg(test)]
+mod test_files;

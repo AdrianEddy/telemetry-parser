@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! XR bmdt: lengths include the type/camera bytes, but exclude the u16 length.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use crate::tags_impl::{TimeScalar, TimeVector3};
 
 #[derive(Default)]
@@ -11,15 +11,16 @@ pub(super) struct Records {
     pub exposure: Vec<TimeScalar<f64>>,
 }
 
-pub(super) fn parse(buf: &[u8], cancel: &AtomicBool, progress: &impl Fn(f64)) -> Records {
+pub(super) fn parse(buf: &[u8], cancel: &AtomicBool, progress: &impl Fn(f64)) -> std::io::Result<Records> {
     let mut out = Records::default();
-    if buf.len() < 14 || u16::from_le_bytes([buf[0], buf[1]]) != 12 { return out; }
+    if buf.len() < 14 || u16::from_le_bytes([buf[0], buf[1]]) != 12 { return Ok(out); }
     // The header's last u16 is microseconds across the sensor. Studio uses
     // this field both for row correction and exposure-centre timing.
     let readout = u16::from_le_bytes([buf[12], buf[13]]);
     out.readout_ms = (readout > 0).then_some(readout as f64 / 1000.0);
     let mut offset = 14;
-    while offset + 4 <= buf.len() && !cancel.load(Ordering::Relaxed) {
+    while offset + 4 <= buf.len() {
+        crate::util::check_cancelled(cancel)?;
         progress(offset as f64 / buf.len() as f64);
         let len = u16::from_le_bytes([buf[offset], buf[offset+1]]) as usize + 2;
         if len < 4 { break; }
@@ -47,5 +48,5 @@ pub(super) fn parse(buf: &[u8], cancel: &AtomicBool, progress: &impl Fn(f64)) ->
             _ => {}, // GPS, temperature, other sensor IDs and future types.
         }
     }
-    out
+    Ok(out)
 }

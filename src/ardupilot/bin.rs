@@ -115,7 +115,7 @@ pub fn parse_full<T: Read + Seek, F: Fn(f64)>(stream: &mut T, size: u64, progres
     while (size as i64 - stream.stream_position()? as i64) >= 3 {
         let mut update_format = BTreeMap::new();
 
-        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        util::check_cancelled(&cancel_flag)?;
         if size > 0 {
             progress_cb(stream.stream_position()? as f64 / size as f64);
         }

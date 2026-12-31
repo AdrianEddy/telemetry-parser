@@ -168,7 +168,6 @@ impl Zcam {
 
     pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, size: u64, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         let mut samples = Vec::new();
-        let cancel_flag2 = cancel_flag.clone();
 
         // A file cut from recordings times its readings as its source does, by its segment table: read first. A probe
         // reads no table
@@ -187,7 +186,7 @@ impl Zcam {
                 Ok(p) => p,
                 Err(e) => {
                     log::warn!("zcam: failed to parse ProductMeta: {e:?} | head={}", crate::util::to_hex(&data[..data.len().min(64)]));
-                    return;
+                    return ControlFlow::Continue(());
                 }
             };
 
@@ -237,9 +236,7 @@ impl Zcam {
             info.tag_map = Some(tag_map);
             samples.push(info);
 
-            if options.probe_only {
-                cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            util::enough_when(options.probe_only)
         }, cancel_flag)?;
 
         Ok(samples)

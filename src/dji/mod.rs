@@ -247,8 +247,6 @@ impl Dji {
         let mut held_imu: Vec<HeldImu> = Vec::new();
         let mut held_quaternions: Vec<HeldQuaternions> = Vec::new();
 
-        let cancel_flag2 = cancel_flag.clone();
-
         macro_rules! handle_parsed {
             ($info:ident, $parsed:expr, $imu:ident => $attitude:expr, $raw:expr) => {
                 let mut tag_map = GroupedTagMap::new();
@@ -410,10 +408,6 @@ impl Dji {
                 $info.tag_map = Some(tag_map);
 
                 samples.push($info);
-
-                if options.probe_only {
-                    cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
             };
         }
 
@@ -497,6 +491,7 @@ impl Dji {
                 which_proto = Some(schema);
             }
             handle_sample!(info, data);
+            util::enough_when(options.probe_only && !samples.is_empty())
         }, cancel_flag)?;
 
         // The frames are timed by the camera's frame clock, the rate of their own timestamps, and the video's exact frame
