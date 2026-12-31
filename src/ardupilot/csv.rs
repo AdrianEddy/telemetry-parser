@@ -29,7 +29,7 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
             "ACC"  => (7, None, Some(4)),
             _ => continue,
         };
-        if row.len() < fields { continue; }
+        if row.len() < fields { rows.leave_out(); continue; }
 
         let readings = crate::try_block!(_, {
             let t = row[1].parse::<f64>().ok()? * time_scale;

@@ -52,7 +52,7 @@ impl GyroflowGcsv {
                 .from_reader(Cursor::new(header_block));
 
             for row in csv.records() {
-                let row = row.ok()?;
+                let Ok(row) = row else { continue };
                 if row.len() == 2 {
                     header.insert(row[0].to_owned(), row[1].to_owned());
                     continue;
@@ -111,42 +111,25 @@ impl GyroflowGcsv {
                 continue;
             } else if &row[0] == "t" || &row[0] == "time" {
                 passed_header = true;
-                time_scale =  header.remove("tscale").unwrap_or("0.001".to_owned()).parse::<f64>().unwrap();
+                time_scale = util::header_number(&mut header, "tscale", 0.001)?;
                 continue;
             }
 
             let Ok(time) = row[0].parse::<f64>() else { rows.leave_out(); continue; };
             let time = time * time_scale;
-            if row.len() >= 4 {
-                gyro.push(TimeVector3 {
-                    t: time,
-                    x: row[1].parse::<f64>().unwrap_or_default(),
-                    y: row[2].parse::<f64>().unwrap_or_default(),
-                    z: row[3].parse::<f64>().unwrap_or_default(),
-                });
-            }
-            if row.len() >= 7 {
-                accl.push(TimeVector3 {
-                    t: time,
-                    x: row[4].parse::<f64>().unwrap_or_default(),
-                    y: row[5].parse::<f64>().unwrap_or_default(),
-                    z: row[6].parse::<f64>().unwrap_or_default()
-                });
-            }
-            if row.len() >= 10 {
-                magn.push(TimeVector3 {
-                    t: time,
-                    x: row[7].parse::<f64>().unwrap_or_default(),
-                    y: row[8].parse::<f64>().unwrap_or_default(),
-                    z: row[9].parse::<f64>().unwrap_or_default()
-                });
-            }
+            let vector = |at: usize| crate::try_block!(_, {
+                TimeVector3 { t: time, x: row.get(at)?.parse::<f64>().ok()?, y: row.get(at + 1)?.parse::<f64>().ok()?, z: row.get(at + 2)?.parse::<f64>().ok()? }
+            });
+            let Some(g) = vector(1) else { rows.leave_out(); continue; };
+            gyro.push(g);
+            accl.extend(vector(4));
+            magn.extend(vector(7));
         }
         rows.finish(!gyro.is_empty())?;
 
-        let accl_scale = 1.0 / header.remove("ascale").unwrap_or("1.0".to_owned()).parse::<f64>().unwrap();
-        let gyro_scale = 1.0 / header.remove("gscale").unwrap_or("1.0".to_owned()).parse::<f64>().unwrap() * std::f64::consts::PI / 180.0;
-        let mag_scale = 100.0 / header.remove("mscale").unwrap_or("1.0".to_owned()).parse::<f64>().unwrap(); // Gauss to microtesla
+        let accl_scale = 1.0 / util::header_number(&mut header, "ascale", 1.0)?;
+        let gyro_scale = 1.0 / util::header_number(&mut header, "gscale", 1.0)? * std::f64::consts::PI / 180.0;
+        let mag_scale = 100.0 / util::header_number(&mut header, "mscale", 1.0)?; // Gauss to microtesla
         let imu_orientation = header.remove("orientation").unwrap_or("xzY".to_owned()); // default
 
         let mut map = GroupedTagMap::new();

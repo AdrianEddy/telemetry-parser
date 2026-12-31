@@ -27,20 +27,16 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
         .from_reader(stream);
 
     let mut rows = util::Rows::new(csv, cancel_flag);
-    for row in &mut rows {
+    while let Some(row) = rows.next() {
         let row = row?;
         if let Some(ref h) = headers {
             let map = util::create_csv_map(&row, &h);
 
-            if !map.contains_key("Clock:offsetTime") {
-                continue;
-            }
-
-            let ts = map.get("Clock:offsetTime").and_then(|x| x.parse::<f64>().ok()).unwrap_or_default();
+            let Some(ts) = map.get("Clock:offsetTime").and_then(|x| x.parse::<f64>().ok()) else { rows.leave_out(); continue; };
             if first_timestamp == 0.0 {
                 first_timestamp = ts;
             }
-            last_timestamp = ts;
+            let readings_before = accl.len() + gyro.len() + magn.len() + quat.len();
             // if ts > 20.0 {
             //     dbg!(&map);
             // }
@@ -81,12 +77,16 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
                     ),
                 });
             });
+            // The other modules' rows have none, one shorter than the header is cut
+            let has_readings = accl.len() + gyro.len() + magn.len() + quat.len() > readings_before;
+            if !has_readings && row.len() < h.len() { rows.leave_out(); continue; }
+            last_timestamp = ts;
         } else if row.len() > 3 {
             headers = Some(row.iter().map(|x| x.trim().into()).collect::<Vec<String>>());
         }
     }
 
-    rows.finish(!gyro.is_empty() || !accl.is_empty())?;
+    rows.finish(!gyro.is_empty() || !accl.is_empty() || !magn.is_empty() || !quat.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

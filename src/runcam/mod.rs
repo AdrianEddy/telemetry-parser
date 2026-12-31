@@ -125,17 +125,13 @@ impl Runcam {
             let row = row?;
             if &row[0] == "time" || &row[0] == "time(ms)" { continue; }
 
-            let vector = |t: f64, at: usize| Some(TimeVector3 { t, x: row[at].parse().ok()?, y: row[at + 1].parse().ok()?, z: row[at + 2].parse().ok()? });
-            let readings = crate::try_block!(_, {
-                let time = row[0].parse::<f64>().ok()? / 1_000.0;
-                let g = if row.len() >= 4 { Some(vector(time, 1)?) } else { None };
-                let a = if row.len() >= 7 { Some(vector(time, 4)?) } else { None };
-                (g, a)
+            let vector = |at: usize| crate::try_block!(_, {
+                TimeVector3 { t: row[0].parse::<f64>().ok()? / 1_000.0, x: row.get(at)?.parse().ok()?, y: row.get(at + 1)?.parse().ok()?, z: row.get(at + 2)?.parse().ok()? }
             });
-            let Some((g, a)) = readings else { rows.leave_out(); continue; };
-            gyro.extend(g);
+            let Some(g) = vector(1) else { rows.leave_out(); continue; };
+            gyro.push(g);
             // Fix RC5 accelerometer orientation
-            accl.extend(a.map(|a| if is_runcam5 { TimeVector3 { t: a.t, x: a.y, y: a.z, z: -a.x } } else { a }));
+            accl.extend(vector(4).map(|a| if is_runcam5 { TimeVector3 { t: a.t, x: a.y, y: a.z, z: -a.x } } else { a }));
         }
         rows.finish(!gyro.is_empty())?;
 

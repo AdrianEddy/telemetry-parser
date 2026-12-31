@@ -76,6 +76,7 @@ pub fn parse<T: Read + Seek>(_stream: &mut T, _size: u64, filepath: &str, cancel
     let mut last_timestamp = 0.0;
     let mut first_timestamp = 0.0;
 
+    let mut left_out = 0;
     for path in paths {
         let filename = filesystem::get_filename(&path);
         let mut file = filesystem::open_file(&path)?;
@@ -87,52 +88,26 @@ pub fn parse<T: Read + Seek>(_stream: &mut T, _size: u64, filepath: &str, cancel
             .from_reader(&mut file.file);
 
         let mut rows = util::Rows::new(csv, cancel_flag);
-        for row in &mut rows {
+        while let Some(row) = rows.next() {
             let row = row?;
-
-            if row.len() != 4 {
-                continue;
-            }
-            let ts = row.get(3).unwrap().parse::<f64>().unwrap_or_default() / 1_000_000_000.0;
-
+            let numbers = row.iter().map(|x| x.parse::<f64>().ok()).collect::<Option<Vec<_>>>();
+            let Some(&[x, y, z, time]) = numbers.as_deref() else { rows.leave_out(); continue; };
+            last_timestamp = time / 1_000_000_000.0;
             if first_timestamp == 0.0 {
-                first_timestamp = ts;
+                first_timestamp = last_timestamp;
             }
-            let ts = ts - first_timestamp;
-            last_timestamp = ts;
-
+            let reading = TimeVector3 { t: last_timestamp - first_timestamp, x, y, z };
             if filename.ends_with("gyro.csv") {
-                crate::try_block!({
-                    gyro.push(TimeVector3 {
-                        t: ts as f64,
-                        x: row.get(0)?.parse::<f64>().ok()?,
-                        y: row.get(1)?.parse::<f64>().ok()?,
-                        z: row.get(2)?.parse::<f64>().ok()?
-                    });
-                });
+                gyro.push(reading);
             } else if filename.ends_with("accel.csv") {
-                crate::try_block!({
-                    accl.push(TimeVector3 {
-                        t: ts as f64,
-                        x: row.get(0)?.parse::<f64>().ok()?,
-                        y: row.get(1)?.parse::<f64>().ok()?,
-                        z: row.get(2)?.parse::<f64>().ok()?
-                    });
-                });
+                accl.push(reading);
             } else if filename.ends_with("magnetic.csv") {
-                crate::try_block!({
-                    magn.push(TimeVector3 {
-                        t: ts as f64,
-                        x: row.get(0)?.parse::<f64>().ok()?,
-                        y: row.get(1)?.parse::<f64>().ok()?,
-                        z: row.get(2)?.parse::<f64>().ok()?
-                    });
-                });
+                magn.push(reading);
             }
         }
-        // One of the recording's files: the others have readings where it has none
-        rows.finish(true)?;
+        left_out += rows.left_out;
     }
+    util::report_rows_left_out(left_out, !gyro.is_empty() || !accl.is_empty() || !magn.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

@@ -102,6 +102,8 @@ fn a_fusions_halves_name_each_other() {
     assert_eq!(partner("103GFRNT/GF010002.MP4"), Some((SiblingRole::Back, relative("103GBACK"), "GB010002.MP4".into())));
     assert_eq!(partner("103GBACK/gb120002.mp4"), Some((SiblingRole::Front, relative("103GFRNT"), "GF120002.mp4".into())));
     // Moved out of the camera's folders, and as a trim of it is named
+    // A date is no number of a Fusion's
+    for name in ["GB20240101.mp4", "GF20240101.mp4", "GPFR20240101.mp4"] { assert_eq!(partner(name), None, "{name}"); }
     assert_eq!(partner("clips/gpfr4425_trimmed.mp4"), Some((SiblingRole::Back, SiblingDir::Same, "GPBK4425_trimmed.mp4".into())));
     for other in ["103GFRNT/GPFR4425.THM", "103GFRNT/GPFR4425.LRV", "GOPR4425.MP4", "GPFRONT1.MP4", "GPFR44.MP4", "GP014425.MP4", "GF010002.JPG", "GF0100.MP4", "GH010002.MP4", "GBack0002.mp4"] {
         assert_eq!(partner(other), None, "{other}");

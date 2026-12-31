@@ -121,25 +121,37 @@ impl Seek for Stopping<'_> {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> { self.inner.seek(pos) }
 }
 
-/// A text log of `rows` rows after `head`, `row` with the row's number where it has `#`
-fn text(head: &str, row: &str, rows: usize) -> Vec<u8> {
-    (0..rows).fold(head.as_bytes().to_vec(), |mut log, i| { log.extend(row.replace('#', &i.to_string()).as_bytes()); log })
+/// A text log: its parser, its name, what is before its rows, and a row with the turn 1, 2, 3 and its time, `#`: a number
+/// from 1000, or `@`: a time of day (`$` with a colon before the milliseconds)
+struct Log<'a>(&'static str, &'static str, &'static str, &'a str);
+
+impl Log<'_> {
+    fn row(&self, i: usize) -> String {
+        let time = |dot| format!("10:{:02}:{:02}{dot}{:03}", i / 60_000, i / 1000 % 60, i % 1000);
+        self.3.replace('#', &(1000 + i).to_string()).replace('@', &time('.')).replace('$', &time(':'))
+    }
+    fn of_rows(&self, rows: usize) -> Vec<u8> {
+        (0..rows).fold(self.2.as_bytes().to_vec(), |mut log, i| { log.extend(self.row(i).as_bytes()); log })
+    }
 }
 
-/// The text logs a parser reads row by row, by the name of their parser
-fn logs(rows: usize) -> Vec<(&'static str, &'static str, Vec<u8>)> {
-    let name = "\"loopIteration\",\"time\",\"gyroADC[0]\",\"gyroADC[1]\",\"gyroADC[2]\"\n";
+/// A log per parser of one, and per form it reads
+fn logs() -> Vec<Log<'static>> {
     vec![
-        ("GyroflowGcsv", "log.gcsv", text("GYROFLOW IMU LOG\nversion,1.3\ntscale,0.001\nt,gx,gy,gz\n", "#,1,2,3\n", rows)),
-        ("BlackBox", "log.csv", text(name, "#,#,1,2,3\n", rows)),
-        ("ArduPilot", "log.log", text("FMT,1\nPARM,1\n", "VSTB,#,1,2,3,4,5,6\n", rows)),
-        ("Dji", "flight.csv", text("Clock:Tick,Clock:offsetTime,IMU_ATTI(0):gyroX,IMU_ATTI(0):gyroY,IMU_ATTI(0):gyroZ\n", "1,#,1,2,3\n", rows)),
-        ("Runcam", "RC_0001.csv", text("time,x,y,z,ax,ay,az\n", "#,1,2,3,4,5,6\n", rows)),
-        ("WitMotion", "log.txt", text("Time(s)\tChipTime\tAngleX(deg)\twx(deg/s)\twy(deg/s)\twz(deg/s)\n", "#\t\t1\t1\t2\t3\n", rows)),
-        ("PhoneApps", "sensor_logger.csv", text("SamplingTime, AccelerationX, AccelerationY, AccelerationZ, GyroX, GyroY, GyroZ\n", "#,1,2,3,4,5,6\n", rows)),
-        ("PhoneApps", "gyro.csv", text("Time, Rotation Rate (X), Rotation Rate (Y), Rotation Rate (Z)\n", "#,1,2,3\n", rows)),
-        ("PhoneApps", "sensor_record.csv", text("Timestamp,Milliseconds,X,Y,Z\n", "1,#,1,2,3\n", rows)),
-        ("PhoneApps", "recorder.csv", text("Time,Xg,Yg,Zg,Pitch,Roll,Yaw\n", "#,1,2,3,4,5,6\n", rows)),
+        Log("GyroflowGcsv", "log.gcsv", "GYROFLOW IMU LOG\nversion,1.3\ntscale,0.001\nt,gx,gy,gz,ax,ay,az\n", "#,1,2,3,4,5,6\n"),
+        Log("BlackBox", "log.csv", "\"loopIteration\",\"time\",\"gyroADC[0]\",\"gyroADC[1]\",\"gyroADC[2]\"\n", "#,#,1,2,3\n"),
+        Log("ArduPilot", "log.log", "FMT,1\nPARM,1\n", "VSTB,#,1,2,3,4,5,6\n"),
+        Log("Dji", "flight.csv", "Clock:Tick,Clock:offsetTime,IMU_ATTI(0):gyroX,IMU_ATTI(0):gyroY,IMU_ATTI(0):gyroZ\n", "1,#,1,2,3\n"),
+        Log("Runcam", "RC_0001.csv", "time,x,y,z,ax,ay,az\n", "#,1,2,3,4,5,6\n"),
+        Log("WitMotion", "log.txt", "Time(s)\tChipTime\tAngleX(deg)\twx(deg/s)\twy(deg/s)\twz(deg/s)\n", "#\t2024-05-01 @\t1\t1\t2\t3\n"),
+        Log("WitMotion", "log2.txt", "Date Time ax ay az wx wy wz AngleX AngleY AngleZ\n", "2024-05-01 @ 4 5 6 1 2 3 7 8 9\n"),
+        Log("WitMotion", "log3.txt", "time\tAccX(g)\tAccY(g)\tAccZ(g)\tAsX(°/s)\tAsY(°/s)\tAsZ(°/s)\n", "2024-05-01 $\t4\t5\t6\t1\t2\t3\n"),
+        Log("WitMotion", "log4.txt", "Time\tChip Time()\tAngular velocity X(°/s)\tAngular velocity Y(°/s)\tAngular velocity Z(°/s)\tQuaternions 0()\n", "#\t2024-05-01 $\t1\t2\t3\t1\n"),
+        Log("PhoneApps", "sensor_logger.csv", "SamplingTime, AccelerationX, AccelerationY, AccelerationZ, GyroX, GyroY, GyroZ\n", "#,4,5,6,1,2,3\n"),
+        Log("PhoneApps", "gyro.csv", "Time, Rotation Rate (X), Rotation Rate (Y), Rotation Rate (Z)\n", "#,1,2,3\n"),
+        Log("PhoneApps", "sensor_record.csv", "Timestamp,Milliseconds,X,Y,Z\n", "1,#,1,2,3\n"),
+        Log("PhoneApps", "recorder.csv", "Time,Xg,Yg,Zg,Pitch,Roll,Yaw\n", "#,4,5,6,1,2,3\n"),
+        Log("PhoneApps", "Gyroscope.csv", "time,seconds_elapsed,z,y,x\n", "#,#,1,2,3\n"),
     ]
 }
 
@@ -147,8 +159,9 @@ fn logs(rows: usize) -> Vec<(&'static str, &'static str, Vec<u8>)> {
 fn a_log_cancelled_on_its_way_is_read_no_further() {
     // Past the read of the whole file its format is told by, and into the parse
     const INTO: usize = 64 << 10;
-    // RunCam's and this Blackbox's logs are in memory by then
-    let of_rows = logs(100_000).into_iter().filter(|(parser, ..)| *parser != "Runcam");
+    // These are in memory by then
+    const IN_MEMORY: [&str; 4] = ["RC_0001.csv", "log2.txt", "log3.txt", "log4.txt"];
+    let of_rows = logs().into_iter().filter(|log| !IN_MEMORY.contains(&log.1)).map(|log| (log.0, log.1, log.of_rows(100_000)));
     let zeros = |head: &[u8]| [head, &vec![0; 1 << 20]].concat();
     let binary = [
         ("SenseFlow", "log.bin", zeros(b"SenseFlow   ")),
@@ -164,19 +177,50 @@ fn a_log_cancelled_on_its_way_is_read_no_further() {
     }
 }
 
+/// A stream whose drive is gone once `left` bytes were read, `flag` set by it
+struct Fails<'a> { inner: Cursor<&'a [u8]>, left: usize, flag: Option<Arc<AtomicBool>> }
+impl Read for Fails<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.left == 0 && !buf.is_empty() {
+            if let Some(flag) = &self.flag { flag.store(true, Relaxed); }
+            return Err(Error::other("the drive is gone"));
+        }
+        let most = buf.len().min(self.left);
+        let n = self.inner.read(&mut buf[..most])?;
+        self.left -= n;
+        Ok(n)
+    }
+}
+impl Seek for Fails<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> { self.inner.seek(pos) }
+}
+
+/// Wherever in its file a parse is when the drive goes, it is an error, or a stop where the drive went by one
+#[test]
+fn a_reader_that_fails_on_the_way_fails_the_parse() {
+    let of_logs = logs().into_iter().map(|log| (log.0, log.1, log.of_rows(100)));
+    for (parser, name, file) in files().into_iter().chain(probed(3)).chain(of_logs) {
+        let mut whole = Watched::new(Cursor::new(&file[..]));
+        Input::from_stream_with_options(&mut whole, file.len() as u64, name, |_| (), Arc::default(), options(false)).unwrap();
+        let bytes = whole.bytes_read() as usize;
+        for left in (0..bytes).step_by(bytes.div_ceil(60)).chain([bytes - 1]) {
+            for (stops, expected) in [(false, ErrorKind::Other), (true, ErrorKind::Interrupted)] {
+                let flag = Arc::new(AtomicBool::new(false));
+                let mut stream = Fails { inner: Cursor::new(&file), left, flag: stops.then(|| flag.clone()) };
+                let result = Input::from_stream_with_options(&mut stream, file.len() as u64, name, |_| (), flag, options(false));
+                assert_eq!(result.err().map(|e| e.kind()), Some(expected), "{parser} {name}, after {left} of {bytes} bytes");
+            }
+        }
+    }
+}
+
 /// Whatever a stop makes of a parse, it is a stop: an error of the reader or of the format, or a file read whole
 #[test]
 fn a_stop_is_interrupted_whatever_it_came_with() {
-    struct Fails(Arc<AtomicBool>);
-    impl Read for Fails {
-        fn read(&mut self, _: &mut [u8]) -> Result<usize> { self.0.store(true, Relaxed); Err(Error::other("the drive is gone")) }
-    }
-    impl Seek for Fails {
-        fn seek(&mut self, _: SeekFrom) -> Result<u64> { Ok(0) }
-    }
     let flag = Arc::new(AtomicBool::new(false));
     let kind = |result: Result<Input>| result.err().map(|e| e.kind());
-    assert_eq!(kind(Input::from_stream(&mut Fails(flag.clone()), 4096, "clip.mp4", |_| (), flag)), Some(ErrorKind::Interrupted));
+    let mut fails = Fails { inner: Cursor::new(&[]), left: 0, flag: Some(flag.clone()) };
+    assert_eq!(kind(Input::from_stream(&mut fails, 4096, "clip.mp4", |_| (), flag)), Some(ErrorKind::Interrupted));
 
     // Set before the call, nothing of the file is read
     let file = vec![7; 4096];
@@ -191,36 +235,78 @@ fn a_stop_is_interrupted_whatever_it_came_with() {
     assert_eq!(kind(Input::from_stream_with_options(&mut stream, 4096, "clip.mp4", |_| (), flag, options(false))), Some(ErrorKind::Interrupted));
 }
 
-fn gyroscope_readings(input: &Input) -> usize {
+fn gyroscope_readings(input: &Input) -> Vec<tags_impl::TimeVector3<f64>> {
     use tags_impl::{GetWithType, GroupId, TagId, TimeVector3};
     input.samples.iter()
         .filter_map(|x| x.tag_map.as_ref()?.get(&GroupId::Gyroscope)?.get_t(TagId::Data) as Option<&Vec<TimeVector3<f64>>>)
-        .map(Vec::len).sum()
+        .flatten().cloned().collect()
 }
 
-/// The power goes while a camera writes its log, which then ends within a row
+/// The power goes while a camera writes its log, which then ends anywhere in a row
 #[test]
 fn a_log_cut_off_in_a_row_keeps_the_rows_before_it() {
-    for (parser, name, mut file) in logs(100) {
-        let whole = parse(&file, name, false, &Arc::default(), |_| ()).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!((whole.parser_name(), gyroscope_readings(&whole)), (parser, 100), "{name}");
-        file.extend_from_slice(if parser == "ArduPilot" { b"VSTB,100,1,2,3,4,5,-" } else { b"100" });
-        let cut = parse(&file, name, false, &Arc::default(), |_| ()).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(gyroscope_readings(&cut), 100, "{name}");
-        assert_eq!((cut.camera_type(), cut.camera_model()), (whole.camera_type(), whole.camera_model()), "{name}");
+    for log in logs() {
+        let Log(parser, name, ..) = log;
+        let read = |file: &[u8]| parse(file, name, false, &Arc::default(), |_| ()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (file, row) = (log.of_rows(100), log.row(100));
+        let (whole, longer) = (read(&file), read(&log.of_rows(101)));
+        assert_eq!((whole.parser_name(), gyroscope_readings(&whole).len()), (parser, 100), "{name}");
+        let duration = |input: &Input| input.samples[0].duration_ms;
+        assert!(duration(&whole) >= 0.0, "{name}");
+        for at in 1..row.len() {
+            let cut = read(&[&file, &row.as_bytes()[..at]].concat());
+            let of = format!("{name}, a last row of {:?}", &row[..at]);
+            let readings = gyroscope_readings(&cut);
+            assert!([100, 101].contains(&readings.len()), "{of}: {} readings", readings.len());
+            assert!(readings.iter().all(|r| (r.x, r.y, r.z) == (readings[0].x, readings[0].y, readings[0].z)), "{of}: {:?}", readings.last());
+            assert!([duration(&whole), duration(&longer)].contains(&duration(&cut)), "{of}: {}", duration(&cut));
+            assert_eq!((cut.camera_type(), cut.camera_model()), (whole.camera_type(), whole.camera_model()), "{of}");
+        }
     }
+}
+
+/// A damaged sector has a few bytes of its own
+#[test]
+fn a_log_with_a_few_damaged_bytes_keeps_its_other_rows() {
+    for log in logs() {
+        let file = [log.of_rows(100), vec![0xff, 0xfe, 0x80, b'\n'], log.row(100).into_bytes()].concat();
+        let input = parse(&file, log.1, false, &Arc::default(), |_| ()).unwrap_or_else(|e| panic!("{}: {e}", log.1));
+        assert_eq!(gyroscope_readings(&input).len(), 101, "{}", log.1);
+    }
+    // In the header of a .gcsv
+    let file = [&b"GYROFLOW IMU LOG\nversion,1.3\nnote,\xff\xfe\nid,a_camera\ntscale,0.001\nt,gx,gy,gz\n"[..], b"1,1,2,3\n"].concat();
+    let input = parse(&file, "log.gcsv", false, &Arc::default(), |_| ()).unwrap();
+    assert_eq!((input.camera_model().map(|x| x.as_str()), gyroscope_readings(&input).len()), (Some("a camera"), 1));
 }
 
 #[test]
 fn a_log_none_of_whose_rows_can_be_read_is_an_error() {
-    for (name, file) in [
-        ("RC_0001.csv", text("time,x,y,z,ax,ay,az\n", "#,?,?,?,?,?,?\n", 20)),
-        ("log.log", text("FMT,1\nPARM,1\n", "VSTB,#,?,?,?,?,?,?\n", 20)),
-        ("log.gcsv", text("GYROFLOW IMU LOG\nversion,1.3\nt,gx,gy,gz\n", "?,1,2,3\n", 20)),
-    ] {
-        let error = parse(&file, name, false, &Arc::default(), |_| ()).err().unwrap_or_else(|| panic!("{name} was read"));
-        assert_eq!(error.kind(), ErrorKind::InvalidData, "{name}");
+    // DJI's has rows without the readings of these columns: they are other modules'
+    for log in logs().into_iter().filter(|log| log.0 != "Dji") {
+        let row = log.3.replace(|c: char| ('1'..='9').contains(&c), "?");
+        let error = parse(&Log(log.0, log.1, log.2, &row).of_rows(20), log.1, false, &Arc::default(), |_| ()).err();
+        assert_eq!(error.unwrap_or_else(|| panic!("{} was read", log.1)).kind(), ErrorKind::InvalidData, "{}", log.1);
     }
+}
+
+#[test]
+fn a_scale_that_is_no_number_is_an_error() {
+    for scale in ["tscale", "gscale", "ascale", "mscale"] {
+        let file = format!("GYROFLOW IMU LOG\nversion,1.3\n{scale},abc\nt,gx,gy,gz\n1,1,2,3\n");
+        let error = parse(file.as_bytes(), "log.gcsv", false, &Arc::default(), |_| ()).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(scale), "{error}");
+    }
+}
+
+/// A gyroscope value past its range is none: nor are the row's others another row's
+#[test]
+fn a_blackbox_reading_out_of_range_is_left_out_alone() {
+    let rows = "0,1000,9999,8,8\n1,2000,1,2,3\n2,3000,9999,8,8\n";
+    let file = format!("loopIteration,time,gyroADC[0],gyroADC[1],gyroADC[2]\n{rows}");
+    let input = parse(file.as_bytes(), "log.csv", false, &Arc::default(), |_| ()).unwrap();
+    let readings = gyroscope_readings(&input);
+    assert_eq!(readings.iter().map(|r| [r.x, r.y, r.z]).collect::<Vec<_>>(), [[1.0, 2.0, 3.0]]);
 }
 
 /// A probe ends its parse by itself, and the flag its caller may share with other work stays unset
@@ -342,4 +428,68 @@ fn a_file_its_parser_cant_read_is_an_error_that_names_it() {
 fn a_file_of_no_known_format_is_an_error() {
     let error = parse(&[7; 4096], "clip.mp4", false, &Arc::default(), |_| ()).err().unwrap();
     assert_eq!(error.to_string(), "Unsupported file format");
+}
+
+/// A phone's app writes a file per sensor, the gyroscope's calibrated and as it came: the latter is taken where it has readings
+#[test]
+fn an_android_recording_keeps_the_readings_of_the_file_that_has_them() {
+    const HEAD: &str = "time,seconds_elapsed,z,y,x\n";
+    let rows = |z: &str| (0..100).map(|i| format!("{},{i},{z},2,1\n", 1000 + i)).collect::<String>();
+    let z_of = |uncalibrated: &str| {
+        let folder = Folder::new("android");
+        let calibrated = format!("{HEAD}{}", rows("3"));
+        let path = folder.write("Gyroscope.csv", calibrated.as_bytes());
+        folder.write("GyroscopeUncalibrated.csv", format!("{HEAD}{uncalibrated}").as_bytes());
+        let input = Input::from_stream(&mut Cursor::new(calibrated.as_bytes()), calibrated.len() as u64, &path, |_| (), Arc::default()).unwrap();
+        let readings = gyroscope_readings(&input);
+        (readings.len(), readings[0].z)
+    };
+    assert_eq!(z_of(""), (100, 3.0), "the header alone");
+    assert_eq!(z_of("1000,0,"), (100, 3.0), "cut in its first row");
+    assert_eq!(z_of(&rows("4")), (100, 4.0), "whole");
+}
+
+#[test]
+fn a_recording_none_of_whose_files_has_readings_is_an_error() {
+    let numbers = "1,,3,1000\n".repeat(30);
+    for (name, others, log) in [
+        ("Gyroscope.csv", ["GyroscopeUncalibrated.csv", "Accelerometer.csv"], "time,seconds_elapsed,z,y,x\n1000,1,?,?,?\n".to_owned()),
+        ("VID_1gyro.csv", ["VID_1accel.csv", "VID_1magnetic.csv"], numbers),
+    ] {
+        let folder = Folder::new(name);
+        let path = folder.write(name, log.as_bytes());
+        for other in others { folder.write(other, log.as_bytes()); }
+        let result = Input::from_stream(&mut Cursor::new(log.as_bytes()), log.len() as u64, &path, |_| (), Arc::default());
+        assert_eq!(result.err().map(|e| e.kind()), Some(ErrorKind::InvalidData), "{name}");
+    }
+}
+
+#[test]
+fn an_opencamera_recordings_length_is_from_its_first_reading_to_its_last() {
+    let folder = Folder::new("opencamera");
+    let log = (0..100).map(|i| format!("1,2,3,{}\n", 5_000_000_000u64 + i * 10_000_000)).collect::<String>();
+    let path = folder.write("VID_1gyro.csv", log.as_bytes());
+    let input = Input::from_stream(&mut Cursor::new(log.as_bytes()), log.len() as u64, &path, |_| (), Arc::default()).unwrap();
+    assert_eq!(gyroscope_readings(&input).len(), 100);
+    assert!((input.samples[0].duration_ms - 0.99).abs() < 1e-9, "{}", input.samples[0].duration_ms);
+}
+
+/// A network's stream gives a read less than it asks for
+#[test]
+fn a_stream_of_short_reads_is_read_whole() {
+    struct Short<'a>(Cursor<&'a [u8]>);
+    impl Read for Short<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> { let most = buf.len().min(100); self.0.read(&mut buf[..most]) }
+    }
+    impl Seek for Short<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> { self.0.seek(pos) }
+    }
+    let of_logs = logs().into_iter().map(|log| (log.0, log.1, log.of_rows(100)));
+    for (parser, name, file) in files().into_iter().chain(probed(3)).chain(of_logs) {
+        let whole = parse(&file, name, false, &Arc::default(), |_| ()).unwrap();
+        let input = Input::from_stream_with_options(&mut Short(Cursor::new(&file)), file.len() as u64, name, |_| (), Arc::default(), options(false))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((input.parser_name(), input.samples.len()), (parser, whole.samples.len()), "{name}");
+        assert_eq!(gyroscope_readings(&input).len(), gyroscope_readings(&whole).len(), "{name}");
+    }
 }

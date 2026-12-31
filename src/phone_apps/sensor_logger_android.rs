@@ -13,9 +13,11 @@ pub fn detect(buffer: &[u8]) -> bool {
 }
 
 pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
-    let mut gyro = Vec::new();
-    let mut accl = Vec::new();
-    let mut magn = Vec::new();
+    // Of the gyroscope, the accelerometer and the magnetometer: the readings of the file of each, and of its uncalibrated
+    // one, which are taken where there are any
+    const SENSORS: [&str; 3] = ["Gyroscope", "Accelerometer", "Magnetometer"];
+    let mut readings: [[Vec<TimeVector3<f64>>; 2]; 3] = Default::default();
+    let mut left_out = 0;
 
     let mut last_timestamp = 0.0;
     let mut first_timestamp = 0.0;
@@ -27,60 +29,30 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, cancel_flag
             .from_reader(stream);
 
         let h = csv.headers()?.clone();
-
-        // Prefer uncalibrated data if available
-        if filename.contains("GyroscopeUncalibrated") && !h.is_empty() && !gyro.is_empty() {
-            gyro.clear();
-        } else if filename.contains("AccelerometerUncalibrated") && !h.is_empty() && !accl.is_empty() {
-            accl.clear();
-        } else if filename.contains("MagnetometerUncalibrated") && !h.is_empty() && !magn.is_empty() {
-            magn.clear();
-        }
+        let mut of_file = SENSORS.iter().position(|sensor| filename.contains(sensor))
+            .map(|i| &mut readings[i][filename.contains("Uncalibrated") as usize]);
 
         let mut rows = util::Rows::new(csv, cancel_flag);
-        for row in &mut rows {
+        while let Some(row) = rows.next() {
             let row = row?;
             let map = util::create_csv_map_hdr(&row, &h);
 
-            let mut ts = map.get("time").unwrap_or(&"0.0").parse::<f64>().unwrap_or(0.0); // seconds since UNIX epoch
-            if first_timestamp == 0.0 {
-                first_timestamp = ts;
-            }
-            last_timestamp = ts;
-            ts -= first_timestamp;
-            ts *= 1.0e-9; // nanoseconds to seconds
-
-            if filename.contains("Gyroscope") {
-                crate::try_block!({
-                    gyro.push(TimeVector3 {
-                        t: ts as f64,
-                        x: map.get("x")?.parse::<f64>().ok()?,
-                        y: map.get("y")?.parse::<f64>().ok()?,
-                        z: map.get("z")?.parse::<f64>().ok()?
-                    });
-                });
-            } else if filename.contains("Accelerometer") {
-                crate::try_block!({
-                    accl.push(TimeVector3 {
-                        t: ts as f64,
-                        x: map.get("x")?.parse::<f64>().ok()?,
-                        y: map.get("y")?.parse::<f64>().ok()?,
-                        z: map.get("z")?.parse::<f64>().ok()?
-                    });
-                });
-            } else if filename.contains("Magnetometer") {
-                crate::try_block!({
-                    magn.push(TimeVector3 {
-                        t: ts as f64,
-                        x: map.get("x")?.parse::<f64>().ok()?,
-                        y: map.get("y")?.parse::<f64>().ok()?,
-                        z: map.get("z")?.parse::<f64>().ok()?
-                    });
-                });
+            let reading = crate::try_block!(_, {
+                let time = map.get("time")?.parse::<f64>().ok()?; // nanoseconds since UNIX epoch
+                if first_timestamp == 0.0 {
+                    first_timestamp = time;
+                }
+                let t = (time - first_timestamp) * 1.0e-9; // nanoseconds to seconds
+                (time, TimeVector3 { t, x: map.get("x")?.parse().ok()?, y: map.get("y")?.parse().ok()?, z: map.get("z")?.parse().ok()? })
+            });
+            let Some((time, reading)) = reading else { if of_file.is_some() { rows.leave_out(); } continue; };
+            last_timestamp = time;
+            if let Some(of_file) = &mut of_file {
+                of_file.push(reading);
             }
         }
-        // One of up to six files of the recording: the others have readings where it has none
-        rows.finish(true)
+        left_out += rows.left_out;
+        Ok(())
     };
 
     let filename = filesystem::get_filename(&path);
@@ -95,6 +67,9 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, cancel_flag
             }
         }
     }
+
+    util::report_rows_left_out(left_out, readings.as_flattened().iter().any(|x| !x.is_empty()))?;
+    let [gyro, accl, magn] = readings.map(|[calibrated, uncalibrated]| if uncalibrated.is_empty() { calibrated } else { uncalibrated });
 
     let mut map = GroupedTagMap::new();
 

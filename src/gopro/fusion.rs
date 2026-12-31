@@ -337,7 +337,9 @@ fn file_role(folder: Option<&str>, name: &str) -> Option<(Role, SiblingHint)> {
         "GP" => ("GPFR", "GPBK", name.get(4..8)?),
         _ => ("GF", "GB", name.get(2..8)?),
     };
-    if !number.bytes().all(|b| b.is_ascii_digit()) {
+    // A longer number is another program's, a date's: `GB20240101.mp4`
+    let is_digit = |b: u8| b.is_ascii_digit();
+    if !number.bytes().all(is_digit) || name.as_bytes().get(8).copied().is_some_and(is_digit) {
         return None;
     }
     let starts = |prefix: &str| name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));

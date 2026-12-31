@@ -50,15 +50,15 @@ pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, cancel_flag: &AtomicBool
 
     let h = csv.headers()?.clone();
     let mut rows = util::Rows::new(csv, cancel_flag);
-    for row in &mut rows {
+    while let Some(row) = rows.next() {
         let row = row?;
         let map = util::create_csv_map_hdr(&row, &h);
 
-        let mut ts = map.get("Time").unwrap_or(&"0.0").parse::<f64>().unwrap_or(0.0);
+        let Some(mut ts) = map.get("Time").and_then(|x| x.parse::<f64>().ok()) else { rows.leave_out(); continue; };
         if first_timestamp == 0.0 {
             first_timestamp = ts;
         }
-        last_timestamp = ts;
+        let (time, readings_before) = (ts, accl.len() + gyro.len());
         ts -= first_timestamp;
 
         crate::try_block!({
@@ -77,6 +77,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, cancel_flag: &AtomicBool
                 z: map.get("Yaw")  ?.parse::<f64>().ok()?
             });
         });
+        if accl.len() + gyro.len() == readings_before { rows.leave_out(); continue; }
+        last_timestamp = time;
     }
     rows.finish(!gyro.is_empty() || !accl.is_empty())?;
 

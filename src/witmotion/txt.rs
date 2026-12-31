@@ -16,6 +16,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
     let mut magn = Vec::new();
     let mut quat = Vec::new();
 
+    let mut row_timestamp = 0.0;
     let mut last_timestamp = 0.0;
     let mut first_timestamp = 0.0;
 
@@ -36,14 +37,16 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
 
             let Some(&chip_time) = map.get("ChipTime") else { rows.leave_out(); continue; };
             let ts = if !chip_time.is_empty() {
-                chrono::NaiveDateTime::parse_from_str(chip_time, "%Y-%m-%d %H:%M:%S%.3f").unwrap_or_default().and_utc().timestamp_millis() as f64 / 1000.0
+                let Ok(time) = chrono::NaiveDateTime::parse_from_str(chip_time, "%Y-%m-%d %H:%M:%S%.3f") else { rows.leave_out(); continue; };
+                time.and_utc().timestamp_millis() as f64 / 1000.0
             } else {
-                last_timestamp + default_step
+                row_timestamp + default_step
             };
+            row_timestamp = ts;
             if first_timestamp == 0.0 {
                 first_timestamp = ts;
             }
-            last_timestamp = ts;
+            let readings_before = accl.len() + gyro.len() + angl.len() + magn.len() + quat.len();
 
             crate::try_block!({
                 accl.push(TimeVector3 {
@@ -88,12 +91,14 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
                     ]
                 });
             });
+            if accl.len() + gyro.len() + angl.len() + magn.len() + quat.len() == readings_before { rows.leave_out(); continue; }
+            last_timestamp = ts;
         } else if row.len() > 3 {
             headers = Some(row.iter().map(|x| x.trim().into()).collect::<Vec<String>>());
         }
     }
 
-    rows.finish(!gyro.is_empty() || !accl.is_empty())?;
+    rows.finish(!gyro.is_empty() || !accl.is_empty() || !angl.is_empty() || !magn.is_empty() || !quat.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

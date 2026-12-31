@@ -330,6 +330,35 @@ pub(crate) fn check_cancelled(cancel_flag: &AtomicBool) -> Result<()> {
     if cancel_flag.load(Relaxed) { Err(Error::new(ErrorKind::Interrupted, "the parse was cancelled")) } else { Ok(()) }
 }
 
+/// The stream of a parse, which keeps the error a read of it failed with: a parser takes one for the end of what it
+/// reads, or goes without an optional part of the file
+pub(crate) struct Source<'a, T> {
+    stream: &'a mut T,
+    pub error: Option<Error>,
+}
+impl<'a, T> Source<'a, T> {
+    pub fn new(stream: &'a mut T) -> Self {
+        Self { stream, error: None }
+    }
+}
+impl<T: Read> Read for Source<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.stream.read(buf).map_err(|e| {
+            // An interrupted read is read again
+            if e.kind() == ErrorKind::Interrupted { return e; }
+            let error = Error::new(e.kind(), e.to_string());
+            self.error.get_or_insert(e);
+            error
+        })
+    }
+}
+// A seek past the file's start is its parser's mistake, not the stream's: no seek is kept
+impl<T: Seek> Seek for Source<'_, T> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> { self.stream.seek(pos) }
+    fn stream_position(&mut self) -> Result<u64> { self.stream.stream_position() }
+    fn seek_relative(&mut self, offset: i64) -> Result<()> { self.stream.seek_relative(offset) }
+}
+
 /// How a callback of `get_track_samples` goes on: it breaks the walk of the samples once it has read `enough`
 pub(crate) fn enough_when(enough: bool) -> ControlFlow<()> {
     if enough { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
@@ -341,7 +370,7 @@ pub(crate) fn enough_when(enough: bool) -> ControlFlow<()> {
 pub(crate) struct Rows<'a, R> {
     records: csv::StringRecordsIntoIter<R>,
     cancel_flag: &'a AtomicBool,
-    left_out: usize,
+    pub left_out: usize,
 }
 
 impl<'a, R: Read> Rows<'a, R> {
@@ -352,15 +381,27 @@ impl<'a, R: Read> Rows<'a, R> {
     pub fn leave_out(&mut self) {
         self.left_out += 1;
     }
-    /// Reports the rows left out. An error when nothing is left without them
+    /// Reports the rows left out (`report_rows_left_out`)
     pub fn finish(self, has_readings: bool) -> Result<()> {
-        match self.left_out {
-            0 => { }
-            n if has_readings => log::warn!("{n} rows of the log can't be read and are left out"),
-            n => return Err(Error::new(ErrorKind::InvalidData, format!("none of the log's readings can be read ({n} rows)"))),
-        }
-        Ok(())
+        report_rows_left_out(self.left_out, has_readings)
     }
+}
+
+/// Reports the `left_out` rows of a log. An error when it has no readings without them
+pub(crate) fn report_rows_left_out(left_out: usize, has_readings: bool) -> Result<()> {
+    match left_out {
+        0 => { }
+        n if has_readings => log::warn!("{n} rows of the log can't be read and are left out"),
+        n => return Err(Error::new(ErrorKind::InvalidData, format!("none of the log's readings can be read ({n} rows)"))),
+    }
+    Ok(())
+}
+
+/// The number a log's header states under `name`, `default` without one. An error for one that is no number: the readings
+/// it scales can't be read
+pub(crate) fn header_number(header: &mut BTreeMap<String, String>, name: &str, default: f64) -> Result<f64> {
+    let Some(value) = header.remove(name) else { return Ok(default) };
+    value.parse().map_err(|_| Error::new(ErrorKind::InvalidData, format!("the log's {name} isn't a number: {value:?}")))
 }
 
 /// An error is the stream's, or `Interrupted` (`check_cancelled`)
@@ -572,20 +613,18 @@ pub(crate) fn in_memory(size: u64) -> Result<usize> {
 }
 
 pub fn read_beginning_and_end<T: Read + Seek>(stream: &mut T, stream_size: u64, read_size: usize) -> Result<Vec<u8>> {
-    let mut all = vec![0u8; read_size*2];
+    let read_size = read_size as u64;
+    let mut all = Vec::with_capacity(stream_size.min(read_size * 2) as usize);
 
     stream.seek(SeekFrom::Start(0))?;
 
-    if stream_size > read_size as u64 * 2 {
-        let read1 = stream.read(&mut all[..read_size])?;
-
+    // A stream may give less than it's asked for: one read alone could end within the file's header
+    if stream_size > read_size * 2 {
+        stream.by_ref().take(read_size).read_to_end(&mut all)?;
         stream.seek(SeekFrom::End(-(read_size as i64)))?;
-        let read2 = stream.read(&mut all[read1..])?;
-
-        all.resize(read1+read2, 0);
+        stream.by_ref().take(read_size).read_to_end(&mut all)?;
     } else {
-        let read = stream.read(&mut all)?;
-        all.resize(read, 0);
+        stream.by_ref().take(read_size * 2).read_to_end(&mut all)?;
     }
 
     stream.seek(SeekFrom::Start(0))?;

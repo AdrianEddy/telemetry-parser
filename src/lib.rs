@@ -81,15 +81,20 @@ macro_rules! impl_formats {
             pub fn from_stream<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>) -> Result<Input> {
                 Self::from_stream_with_options(stream, size, filepath, progress_cb, cancel_flag, InputOptions::default())
             }
-            /// Reads the telemetry of the file. An error for one of no format a parser reads, for one its parser can't read,
+            /// Reads the telemetry of the file. An error for one of no format a parser reads, for one its parser or `stream` can't read,
             /// and, of kind [`ErrorKind::Interrupted`], once `cancel_flag` is set. The flag is only read: it's the
             /// caller's alone to set, also when the parse ends early by itself (`InputOptions::probe_only`)
             pub fn from_stream_with_options<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
                 util::check_cancelled(&cancel_flag)?;
-                let input = Self::read(stream, size, filepath, progress_cb, cancel_flag.clone(), options);
+                let mut source = util::Source::new(stream);
+                let input = Self::read(&mut source, size, filepath.as_ref(), progress_cb, cancel_flag.clone(), options);
                 // Whatever came of a parse that was stopped, an error of its parser or its reader among them, it was stopped
                 util::check_cancelled(&cancel_flag)?;
-                input
+                // And one whose reader failed has failed
+                match source.error {
+                    Some(e) => Err(Error::new(e.kind(), format!("Failed to read {}: {e}", filepath.as_ref().display()))),
+                    None => input,
+                }
             }
             fn read<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
                 let read_mb = if size > 100u64*1024*1024*1024 { // If file is greater than 100 GB, read 500 MB header/footer
