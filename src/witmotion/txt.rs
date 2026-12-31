@@ -2,11 +2,12 @@
 // Copyright © 2021 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut headers = None;
 
     let mut gyro = Vec::new();
@@ -18,7 +19,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     let mut last_timestamp = 0.0;
     let mut first_timestamp = 0.0;
 
-    let mut csv = csv::ReaderBuilder::new()
+    let csv = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .trim(csv::Trim::All)
@@ -27,12 +28,13 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
 
     let default_step = 1.0 / 200.0; // 200 Hz
 
-    for row in csv.records() {
+    let mut rows = util::Rows::new(csv, cancel_flag);
+    while let Some(row) = rows.next() {
         let row = row?;
         if let Some(ref h) = headers {
             let map = util::create_csv_map(&row, &h);
 
-            let chip_time = *map.get("ChipTime").unwrap();
+            let Some(&chip_time) = map.get("ChipTime") else { rows.leave_out(); continue; };
             let ts = if !chip_time.is_empty() {
                 chrono::NaiveDateTime::parse_from_str(chip_time, "%Y-%m-%d %H:%M:%S%.3f").unwrap_or_default().and_utc().timestamp_millis() as f64 / 1000.0
             } else {
@@ -90,6 +92,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
             headers = Some(row.iter().map(|x| x.trim().into()).collect::<Vec<String>>());
         }
     }
+
+    rows.finish(!gyro.is_empty() || !accl.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

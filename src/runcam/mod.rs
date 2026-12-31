@@ -102,9 +102,7 @@ impl Runcam {
         None
     }
 
-    pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, _size: u64, _progress_cb: F, _cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
-        let e = |_| -> Error { ErrorKind::InvalidData.into() };
-
+    pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, _size: u64, _progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         let gyro_buf = if !self.gyro_buf.is_empty() {
             Cow::Borrowed(&self.gyro_buf)
         } else {
@@ -113,46 +111,33 @@ impl Runcam {
             Cow::Owned(vec)
         };
 
-        let mut gyro = Vec::new();
-        let mut accl = Vec::new();
+        let mut gyro: Vec<TimeVector3<f64>> = Vec::new();
+        let mut accl: Vec<TimeVector3<f64>> = Vec::new();
 
-        let mut csv = csv::ReaderBuilder::new()
+        let csv = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
             .trim(csv::Trim::All)
             .from_reader(Cursor::new(gyro_buf.as_ref()));
-        for row in csv.records() {
+        let is_runcam5 = self.model.as_deref() == Some("Runcam 5 Orange");
+        let mut rows = util::Rows::new(csv, &cancel_flag);
+        while let Some(row) = rows.next() {
             let row = row?;
             if &row[0] == "time" || &row[0] == "time(ms)" { continue; }
 
-            let time = row[0].parse::<f64>().map_err(e)? / 1_000.0;
-            if row.len() >= 4 {
-                gyro.push(TimeVector3 {
-                    t: time,
-                    x: row[1].parse::<f64>().map_err(e)?,
-                    y: row[2].parse::<f64>().map_err(e)?,
-                    z: row[3].parse::<f64>().map_err(e)?
-                });
-            }
-            if row.len() >= 7 {
-                // Fix RC5 accelerometer orientation
-                accl.push(if self.model.as_deref() == Some("Runcam 5 Orange") {
-                    TimeVector3 {
-                        t: time,
-                        x: row[5].parse::<f64>().map_err(e)?,
-                        y: row[6].parse::<f64>().map_err(e)?,
-                        z: -row[4].parse::<f64>().map_err(e)?
-                    }
-                } else {
-                    TimeVector3 {
-                        t: time,
-                        x: row[4].parse::<f64>().map_err(e)?,
-                        y: row[5].parse::<f64>().map_err(e)?,
-                        z: row[6].parse::<f64>().map_err(e)?
-                    }
-                });
-            }
+            let vector = |t: f64, at: usize| Some(TimeVector3 { t, x: row[at].parse().ok()?, y: row[at + 1].parse().ok()?, z: row[at + 2].parse().ok()? });
+            let readings = crate::try_block!(_, {
+                let time = row[0].parse::<f64>().ok()? / 1_000.0;
+                let g = if row.len() >= 4 { Some(vector(time, 1)?) } else { None };
+                let a = if row.len() >= 7 { Some(vector(time, 4)?) } else { None };
+                (g, a)
+            });
+            let Some((g, a)) = readings else { rows.leave_out(); continue; };
+            gyro.extend(g);
+            // Fix RC5 accelerometer orientation
+            accl.extend(a.map(|a| if is_runcam5 { TimeVector3 { t: a.t, x: a.y, y: a.z, z: -a.x } } else { a }));
         }
+        rows.finish(!gyro.is_empty())?;
 
         let mut map = GroupedTagMap::new();
 

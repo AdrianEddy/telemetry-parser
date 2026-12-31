@@ -335,6 +335,49 @@ pub(crate) fn enough_when(enough: bool) -> ControlFlow<()> {
     if enough { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
 }
 
+/// The rows of a text log that can be read. One that can't is left out, not the log with it: a log ends in a cut row
+/// when the power goes. Its parser says so of a row whose values it can't read (`leave_out`), and at the end whether it
+/// has any readings (`finish`)
+pub(crate) struct Rows<'a, R> {
+    records: csv::StringRecordsIntoIter<R>,
+    cancel_flag: &'a AtomicBool,
+    left_out: usize,
+}
+
+impl<'a, R: Read> Rows<'a, R> {
+    pub fn new(csv: csv::Reader<R>, cancel_flag: &'a AtomicBool) -> Self {
+        Self { records: csv.into_records(), cancel_flag, left_out: 0 }
+    }
+    /// The row last given can't be read
+    pub fn leave_out(&mut self) {
+        self.left_out += 1;
+    }
+    /// Reports the rows left out. An error when nothing is left without them
+    pub fn finish(self, has_readings: bool) -> Result<()> {
+        match self.left_out {
+            0 => { }
+            n if has_readings => log::warn!("{n} rows of the log can't be read and are left out"),
+            n => return Err(Error::new(ErrorKind::InvalidData, format!("none of the log's readings can be read ({n} rows)"))),
+        }
+        Ok(())
+    }
+}
+
+/// An error is the stream's, or `Interrupted` (`check_cancelled`)
+impl<R: Read> Iterator for Rows<'_, R> {
+    type Item = Result<csv::StringRecord>;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Err(e) = check_cancelled(self.cancel_flag) { return Some(Err(e)); }
+            match self.records.next()? {
+                Ok(row) => return Some(Ok(row)),
+                Err(e) if e.is_io_error() => return Some(Err(e.into())),
+                Err(_) => self.left_out += 1,
+            }
+        }
+    }
+}
+
 /// A sample of this many bytes or fewer has nothing in it: the parsers aren't given it (`read_track_samples`)
 const LONGEST_EMPTY_SAMPLE: u64 = 4;
 
@@ -344,12 +387,15 @@ fn telemetry_track_type(ctx: &MediaContext) -> TrackType {
     if ctx.tracks.iter().any(|x| x.track_type == TrackType::Metadata) { TrackType::Metadata } else { TrackType::Unknown }
 }
 
-/// The byte ranges of the samples a parse reads of an MP4's telemetry track, in the file's order, for a host that fetches
-/// them ahead: from a cloud drive each of the thousands of reads of a few KB is a round trip. They are those of the
-/// first telemetry track with samples (`get_track_samples` with `single`), which every parser reads but CAMM's,
-/// Blackmagic's and FiLMiC's, which read all of the tracks.
+/// The byte ranges of an MP4's telemetry samples that are in the file, in the track's order, for a host that fetches them
+/// ahead: from a cloud drive each of the thousands of reads of a few KB is a round trip.
 ///
-/// None for a file that isn't an MP4, or whose index can't be read. Its parse reads on demand
+/// They are those of the first telemetry track with samples, which is what DJI's, GoPro's, Sony's, Canon's, Freefly's,
+/// Xtra's, Z CAM's and Gyroflow's parsers read, and most of the time of their parse. The others read on demand, and so
+/// is the whole parse of a file with no ranges here, one that isn't an MP4 or whose index can't be read:
+/// - CAMM's, Blackmagic's and FiLMiC's read all of the telemetry tracks, Blackmagic's the start of each frame too
+/// - Nikon's reads the header of each frame of the video
+/// - Insta360's reads its trailer, Vuze's and KanDao's the boxes beside the index, and no track
 pub fn telemetry_ranges<T: Read + Seek>(stream: &mut T, size: u64) -> Vec<Range<u64>> {
     // mp4parse takes the first bytes of any file for a box to step over, which on a cloud drive is a download
     if !starts_with_mp4_box(stream) { return Vec::new(); }
@@ -360,7 +406,7 @@ pub fn telemetry_ranges<T: Read + Seek>(stream: &mut T, size: u64) -> Vec<Range<
         .find_map(|x| mp4parse::unstable::create_sample_table(x, 0.into()))
         .into_iter().flatten()
         .map(|s| s.start_offset.0..s.end_offset.0)
-        .filter(|range| range.end > range.start + LONGEST_EMPTY_SAMPLE)
+        .filter(|range| range.end <= size && range.end.saturating_sub(range.start) > LONGEST_EMPTY_SAMPLE)
         .collect()
 }
 
@@ -372,9 +418,11 @@ fn starts_with_mp4_box<T: Read + Seek>(stream: &mut T) -> bool {
 }
 
 /// A camera's name from the maker and the model its file states, with the maker named once: many models start with it
-/// already ("GoPro" and "GoPro Max"), as a whole word and in any case, and are the name as they are
+/// already ("GoPro" and "GoPro Max"), as a whole word and in any case, and are the name as they are. So is a model of a
+/// maker of its own that writes another's files: Antigravity's are Insta360's, whose brand `camera_type` says
 pub fn camera_name(brand: &str, model: &str) -> String {
     let (brand, model) = (brand.trim(), model.trim());
+    let brand = if model.starts_with("Antigravity ") { "" } else { brand };
     if model.is_empty() { return brand.to_owned(); }
     let named = model.get(..brand.len()).is_some_and(|start| start.eq_ignore_ascii_case(brand))
         && !model[brand.len()..].starts_with(char::is_alphanumeric);

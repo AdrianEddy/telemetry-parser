@@ -328,18 +328,27 @@ pub(crate) fn partner_by_name(folder: Option<&str>, name: &str) -> Option<Siblin
 /// one. A file that has been moved out of that layout still gets a hint — for
 /// the same directory — because the name alone is enough to look for.
 fn file_role(folder: Option<&str>, name: &str) -> Option<(Role, SiblingHint)> {
-    // `GPFR####` / `GPBK####`, then whatever extension the file has — the
-    // camera's own naming, and the four digits are what tells it from a plain
-    // `GOPR`/`GX` clip that happens to start with the same letters.
-    if !name.get(4..8)?.bytes().all(|b| b.is_ascii_digit()) {
+    // `GPFR####` / `GPBK####`, and for the recording's further chapters `GF` / `GB`
+    // with the chapter's two digits before the recording's four: `GPFR0002` goes on
+    // in `GF010002` (GoPro's file naming convention). Then whatever extension the
+    // file has. The digits tell them from a `GOPR` / `GX` clip and from any other
+    // name that starts with the same letters.
+    let (front, back, number) = match &name.get(..2)?.to_ascii_uppercase()[..] {
+        "GP" => ("GPFR", "GPBK", name.get(4..8)?),
+        _ => ("GF", "GB", name.get(2..8)?),
+    };
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let (role, other_role, mine, theirs) = match &name.get(..4)?.to_ascii_uppercase()[..] {
-        "GPFR" => (Role::Front, SiblingRole::Back, "GFRNT", "GBACK"),
-        "GPBK" => (Role::Back, SiblingRole::Front, "GBACK", "GFRNT"),
-        _ => return None,
+    let starts = |prefix: &str| name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+    let (role, other_role, prefix, other, mine, theirs) = if starts(front) {
+        (Role::Front, SiblingRole::Back, front, back, "GFRNT", "GBACK")
+    } else if starts(back) {
+        (Role::Back, SiblingRole::Front, back, front, "GBACK", "GFRNT")
+    } else {
+        return None;
     };
-    let file_name = format!("{}{}", if role == Role::Front { "GPBK" } else { "GPFR" }, name.get(4..)?);
+    let file_name = format!("{other}{}", &name[prefix.len()..]);
     let directory = folder
         .and_then(|d| d.strip_suffix(mine))
         .map_or(SiblingDir::Same, |head| SiblingDir::Relative(format!("../{head}{theirs}")));

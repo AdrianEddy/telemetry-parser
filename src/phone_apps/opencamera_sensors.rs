@@ -2,6 +2,7 @@
 // Copyright © 2022 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 use crate::tags_impl::*;
 use crate::*;
 
@@ -65,7 +66,7 @@ pub fn detect(_buffer: &[u8], filepath: &str, options: &crate::InputOptions) -> 
     !get_possible_paths(filepath).is_empty()
 }
 
-pub fn parse<T: Read + Seek>(_stream: &mut T, _size: u64, filepath: &str, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(_stream: &mut T, _size: u64, filepath: &str, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let paths = get_possible_paths(filepath);
 
     let mut gyro = Vec::new();
@@ -79,13 +80,14 @@ pub fn parse<T: Read + Seek>(_stream: &mut T, _size: u64, filepath: &str, option
         let filename = filesystem::get_filename(&path);
         let mut file = filesystem::open_file(&path)?;
 
-        let mut csv = csv::ReaderBuilder::new()
+        let csv = csv::ReaderBuilder::new()
             .has_headers(false)
             .trim(csv::Trim::All)
             .delimiter(b',')
             .from_reader(&mut file.file);
 
-        for row in csv.records() {
+        let mut rows = util::Rows::new(csv, cancel_flag);
+        for row in &mut rows {
             let row = row?;
 
             if row.len() != 4 {
@@ -128,6 +130,8 @@ pub fn parse<T: Read + Seek>(_stream: &mut T, _size: u64, filepath: &str, option
                 });
             }
         }
+        // One of the recording's files: the others have readings where it has none
+        rows.finish(true)?;
     }
 
     let mut map = GroupedTagMap::new();

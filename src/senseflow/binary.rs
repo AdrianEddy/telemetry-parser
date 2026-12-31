@@ -4,8 +4,9 @@ use crate::tags_impl::*;
 use crate::*;
 use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut stream = std::io::BufReader::new(stream);
 
     let mut gyro = Vec::new();
@@ -97,6 +98,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     let mut sensor_valid = [0u8; 8];
 
     while let Ok(tag) = stream.read_u16::<BigEndian>() {
+        util::check_cancelled(cancel_flag)?;
         if tag == 0xaa55 {
             let mut data_valid = stream.read_u8()?;
             let mut data_length = 0;

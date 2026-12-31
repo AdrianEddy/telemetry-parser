@@ -2,6 +2,7 @@
 // Copyright © 2021 Gro2mi
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
@@ -11,7 +12,7 @@ pub fn detect(buffer: &[u8]) -> bool {
     memmem::find(buffer, b"time,seconds_elapsed").is_some()
 }
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut gyro = Vec::new();
     let mut accl = Vec::new();
     let mut magn = Vec::new();
@@ -36,7 +37,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, options: cr
             magn.clear();
         }
 
-        for row in csv.records() {
+        let mut rows = util::Rows::new(csv, cancel_flag);
+        for row in &mut rows {
             let row = row?;
             let map = util::create_csv_map_hdr(&row, &h);
 
@@ -77,7 +79,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, options: cr
                 });
             }
         }
-        Ok(())
+        // One of up to six files of the recording: the others have readings where it has none
+        rows.finish(true)
     };
 
     let filename = filesystem::get_filename(&path);

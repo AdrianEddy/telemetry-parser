@@ -2,11 +2,12 @@
 // Copyright © 2024 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
 
-pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut headers: Option<Vec<String>> = None;
 
     let mut gyro = Vec::new();
@@ -44,6 +45,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, options: crate::InputOpt
     let buffer = String::from_utf8(buffer).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     for line in buffer.lines() {
+        util::check_cancelled(cancel_flag)?;
         let row = line.split('\t');
 
         if let Some(ref h) = headers {

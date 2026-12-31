@@ -11,7 +11,7 @@
 //! Each source's values are taken to the same tags (`Frame`, `Clip`).
 
 use std::io::*;
-use std::sync::{ Arc, atomic::{ AtomicBool } };
+use std::sync::{ Arc, atomic::AtomicBool };
 
 use crate::tags_impl::*;
 use crate::*;

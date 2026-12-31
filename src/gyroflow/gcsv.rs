@@ -82,7 +82,7 @@ impl GyroflowGcsv {
         None
     }
 
-    pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, _size: u64, _progress_cb: F, _cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+    pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, _size: u64, _progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
 
         let mut header = BTreeMap::new();
 
@@ -90,7 +90,7 @@ impl GyroflowGcsv {
         let mut accl = Vec::new();
         let mut magn = Vec::new();
 
-        let mut csv = csv::ReaderBuilder::new()
+        let csv = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
             .trim(csv::Trim::All)
@@ -100,11 +100,9 @@ impl GyroflowGcsv {
 
         let mut time_scale = 0.001; // default to millisecond
 
-        for row in csv.records() {
-            let row = match row {
-                Ok(row) => row,
-                Err(_) => { continue; }
-            };
+        let mut rows = util::Rows::new(csv, &cancel_flag);
+        while let Some(row) = rows.next() {
+            let row = row?;
 
             if row.len() == 1 {
                 continue; // first line
@@ -117,10 +115,8 @@ impl GyroflowGcsv {
                 continue;
             }
 
-            let time = match row[0].parse::<f64>() {
-                Ok(time) => time * time_scale,
-                Err(e) => { log::error!("Failed to parse time: {row:?} - {e:?}"); continue; }
-            };
+            let Ok(time) = row[0].parse::<f64>() else { rows.leave_out(); continue; };
+            let time = time * time_scale;
             if row.len() >= 4 {
                 gyro.push(TimeVector3 {
                     t: time,
@@ -146,6 +142,8 @@ impl GyroflowGcsv {
                 });
             }
         }
+        rows.finish(!gyro.is_empty())?;
+
         let accl_scale = 1.0 / header.remove("ascale").unwrap_or("1.0".to_owned()).parse::<f64>().unwrap();
         let gyro_scale = 1.0 / header.remove("gscale").unwrap_or("1.0".to_owned()).parse::<f64>().unwrap() * std::f64::consts::PI / 180.0;
         let mag_scale = 100.0 / header.remove("mscale").unwrap_or("1.0".to_owned()).parse::<f64>().unwrap(); // Gauss to microtesla

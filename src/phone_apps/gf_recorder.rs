@@ -2,6 +2,7 @@
 // Copyright © 2021 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 use byteorder::ReadBytesExt;
 
 use crate::tags_impl::*;
@@ -20,7 +21,7 @@ pub fn detect(buffer: &[u8]) -> bool {
     memmem::find(hdr, b"Yaw").is_some()
 }
 
-pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut gyro = Vec::new();
     let mut accl = Vec::new();
 
@@ -31,6 +32,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, options: crate::InputOpt
     let mut buffer = Vec::with_capacity(crate::util::in_memory(size)?);
     let mut prev_chr = '\0';
     while stream.stream_position()? < size {
+        util::check_cancelled(cancel_flag)?;
         let chr = stream.read_u8()? as char;
         if !(prev_chr.is_ascii_whitespace() && chr.is_ascii_whitespace()) || chr == '\n' {
             buffer.push(chr as u8);
@@ -47,7 +49,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, options: crate::InputOpt
         .from_reader(d);
 
     let h = csv.headers()?.clone();
-    for row in csv.records() {
+    let mut rows = util::Rows::new(csv, cancel_flag);
+    for row in &mut rows {
         let row = row?;
         let map = util::create_csv_map_hdr(&row, &h);
 
@@ -75,6 +78,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, size: u64, options: crate::InputOpt
             });
         });
     }
+    rows.finish(!gyro.is_empty() || !accl.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

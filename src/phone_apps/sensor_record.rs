@@ -2,6 +2,7 @@
 // Copyright © 2021 Gro2mi
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
@@ -11,7 +12,7 @@ pub fn detect(buffer: &[u8]) -> bool {
     memmem::find(buffer, b"Timestamp,Milliseconds,X,Y,Z").is_some()
 }
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut gyro = Vec::new();
     let mut accl = Vec::new();
     let mut magn = Vec::new();
@@ -25,7 +26,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
         .from_reader(stream);
 
     let h = csv.headers()?.clone();
-    for row in csv.records() {
+    let mut rows = util::Rows::new(csv, cancel_flag);
+    for row in &mut rows {
         let row = row?;
         let map = util::create_csv_map_hdr(&row, &h);
 
@@ -65,6 +67,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
             });
         });
     }
+    rows.finish(!gyro.is_empty() || !accl.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

@@ -216,7 +216,7 @@ impl Dji {
 
     pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, size: u64, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         if self.model.is_some() {
-            return csv::parse(stream, size, options);
+            return csv::parse(stream, size, &cancel_flag, options);
         }
 
         let mut samples = Vec::new();

@@ -7,70 +7,42 @@ use std::sync::{ Arc, atomic::AtomicBool };
 use crate::tags_impl::*;
 use crate::*;
 
-pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_cb: F, _cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
-    let e = |_| -> Error { ErrorKind::InvalidData.into() };
-
+pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut gyro = Vec::new();
     let mut accl = Vec::new();
 
-    let mut csv = csv::ReaderBuilder::new()
+    let csv = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(stream);
 
     let time_scale = 1.0e-6;
-    for row in csv.records() {
+    // Where a kind of message has its gyroscope and accelerometer readings, and the fewest fields it has
+    let mut rows = util::Rows::new(csv, &cancel_flag);
+    while let Some(row) = rows.next() {
         let row = row?;
-        if &row[0] == "VSTB" && row.len() >= 8 {
-            let time = row[1].parse::<f64>().map_err(e)? * time_scale;
-            gyro.push(TimeVector3 {
-                t: time,
-                x: row[2].parse::<f64>().map_err(e)?,
-                y: row[3].parse::<f64>().map_err(e)?,
-                z: row[4].parse::<f64>().map_err(e)?
-            });
-            accl.push(TimeVector3 {
-                t: time,
-                x: row[5].parse::<f64>().map_err(e)?,
-                y: row[6].parse::<f64>().map_err(e)?,
-                z: row[7].parse::<f64>().map_err(e)?
-            });
-        }
-        if &row[0] == "IMU" && row.len() >= 9 {
-            let time = row[1].parse::<f64>().map_err(e)? * time_scale;
-            gyro.push(TimeVector3 {
-                t: time,
-                x: row[3].parse::<f64>().map_err(e)?,
-                y: row[4].parse::<f64>().map_err(e)?,
-                z: row[5].parse::<f64>().map_err(e)?
-            });
-            accl.push(TimeVector3 {
-                t: time,
-                x: row[6].parse::<f64>().map_err(e)?,
-                y: row[7].parse::<f64>().map_err(e)?,
-                z: row[8].parse::<f64>().map_err(e)?
-            });
-        }
-        if &row[0] == "GYR" && row.len() >= 7 {
-            let time = row[1].parse::<f64>().map_err(e)? * time_scale;
-            gyro.push(TimeVector3 {
-                t: time,
-                x: row[4].parse::<f64>().map_err(e)?,
-                y: row[5].parse::<f64>().map_err(e)?,
-                z: row[6].parse::<f64>().map_err(e)?
-            });
-        }
-        if &row[0] == "ACC" && row.len() >= 7 {
-            let time = row[1].parse::<f64>().map_err(e)? * time_scale;
-            accl.push(TimeVector3 {
-                t: time,
-                x: row[4].parse::<f64>().map_err(e)?,
-                y: row[5].parse::<f64>().map_err(e)?,
-                z: row[6].parse::<f64>().map_err(e)?
-            });
-        }
+        let (fields, g, a) = match &row[0] {
+            "VSTB" => (8, Some(2), Some(5)),
+            "IMU"  => (9, Some(3), Some(6)),
+            "GYR"  => (7, Some(4), None),
+            "ACC"  => (7, None, Some(4)),
+            _ => continue,
+        };
+        if row.len() < fields { continue; }
+
+        let readings = crate::try_block!(_, {
+            let t = row[1].parse::<f64>().ok()? * time_scale;
+            let vector = |at: usize| Some(TimeVector3 { t, x: row[at].parse().ok()?, y: row[at + 1].parse().ok()?, z: row[at + 2].parse().ok()? });
+            let g = match g { Some(at) => Some(vector(at)?), None => None };
+            let a = match a { Some(at) => Some(vector(at)?), None => None };
+            (g, a)
+        });
+        let Some((g, a)) = readings else { rows.leave_out(); continue; };
+        gyro.extend(g);
+        accl.extend(a);
     }
+    rows.finish(!gyro.is_empty() || !accl.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

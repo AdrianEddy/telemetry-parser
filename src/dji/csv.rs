@@ -2,12 +2,13 @@
 // Copyright © 2022 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 use crate::tags_impl::*;
 use crate::*;
 
 // WARNING: Flight logs from DJI FPV are not usable in Gyroflow due to low sampling rate and lack of camera angle information.
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut headers = None;
 
     let mut gyro = Vec::new();
@@ -18,14 +19,15 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     let mut last_timestamp = 0.0;
     let mut first_timestamp = 0.0;
 
-    let mut csv = csv::ReaderBuilder::new()
+    let csv = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .trim(csv::Trim::All)
         .delimiter(b',')
         .from_reader(stream);
 
-    for row in csv.records() {
+    let mut rows = util::Rows::new(csv, cancel_flag);
+    for row in &mut rows {
         let row = row?;
         if let Some(ref h) = headers {
             let map = util::create_csv_map(&row, &h);
@@ -83,6 +85,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
             headers = Some(row.iter().map(|x| x.trim().into()).collect::<Vec<String>>());
         }
     }
+
+    rows.finish(!gyro.is_empty() || !accl.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 

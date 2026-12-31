@@ -85,6 +85,13 @@ macro_rules! impl_formats {
             /// and, of kind [`ErrorKind::Interrupted`], once `cancel_flag` is set. The flag is only read: it's the
             /// caller's alone to set, also when the parse ends early by itself (`InputOptions::probe_only`)
             pub fn from_stream_with_options<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
+                util::check_cancelled(&cancel_flag)?;
+                let input = Self::read(stream, size, filepath, progress_cb, cancel_flag.clone(), options);
+                // Whatever came of a parse that was stopped, an error of its parser or its reader among them, it was stopped
+                util::check_cancelled(&cancel_flag)?;
+                input
+            }
+            fn read<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
                 let read_mb = if size > 100u64*1024*1024*1024 { // If file is greater than 100 GB, read 500 MB header/footer
                     500
                 } else if size > 60u64*1024*1024*1024 { // If file is greater than 60 GB, read 220 MB header/footer
@@ -97,6 +104,7 @@ macro_rules! impl_formats {
                     5
                 };
                 let buf = util::read_beginning_and_end(stream, size, read_mb*1024*1024)?;
+                util::check_cancelled(&cancel_flag)?;
                 if buf.is_empty() {
                     return Err(Error::new(ErrorKind::Other, "File is empty or there was an error trying to load it."));
                 }
@@ -114,9 +122,7 @@ macro_rules! impl_formats {
                             // The file's two ends read for detecting its format, up to 2 × 500 MB, aren't kept for its parse
                             drop(buf);
                             let probe_only = options.probe_only;
-                            // Not every parser looks at the flag, so it's looked at once more after them
-                            let samples = x.parse(stream, size, progress_cb, cancel_flag.clone(), options)
-                                .and_then(|samples| util::check_cancelled(&cancel_flag).map(|()| samples))
+                            let samples = x.parse(stream, size, progress_cb, cancel_flag, options)
                                 .map_err(|e| match e.kind() {
                                     ErrorKind::Interrupted => e,
                                     kind => Error::new(kind, format!("Failed to parse {} as {}: {e}", filepath.as_ref().display(), stringify!($name))),

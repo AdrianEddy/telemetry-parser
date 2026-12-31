@@ -160,6 +160,7 @@ impl GoPro {
             let mut data = Vec::with_capacity(util::in_memory(size)?);
             stream.read_to_end(&mut data)?;
             for pos in memmem::find_iter(&data, b"DEVC") {
+                util::check_cancelled(&cancel_flag)?;
                 let chunk = &data[pos..];
                 if Self::detect_metadata(chunk) {
                     let next = memmem::find(&chunk[8..], b"DEVC").unwrap_or(chunk.len() - 8) + 8;

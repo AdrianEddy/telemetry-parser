@@ -16,14 +16,14 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
 
     let mut headers = None;
 
-    let mut csv = csv::ReaderBuilder::new()
+    let csv = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(stream);
-    for row in csv.records() {
-        util::check_cancelled(&cancel_flag)?;
-
+    let mut has_readings = false;
+    let mut rows = util::Rows::new(csv, &cancel_flag);
+    while let Some(row) = rows.next() {
         let row = row?;
         if row.len() == 2 {
             metadata.insert(row[0].to_owned(), row[1].to_owned());
@@ -35,7 +35,12 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
             continue;
         }
         if let Some(ref h) = headers {
-            let time = row[1].parse::<i64>().unwrap() as f64 / 1000000.0;
+            let Some(time) = row.get(1).and_then(|time| time.parse::<i64>().ok()).filter(|_| row.len() >= h.columns.len()) else {
+                rows.leave_out();
+                continue;
+            };
+            let time = time as f64 / 1000000.0;
+            has_readings = true;
             for (col, value) in h.columns.iter().zip(row.iter()) {
                 let mut desc = col.desc.as_ref().borrow_mut();
                 if let Ok(f) = value.parse::<f64>() {
@@ -50,6 +55,7 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
             }
         }
     }
+    rows.finish(has_readings)?;
 
     let mut map = GroupedTagMap::new();
 
