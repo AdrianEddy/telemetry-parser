@@ -103,6 +103,59 @@ fn a_probe_of_a_blackmagic_clip_reads_a_motion_sample() {
     assert_eq!((input.samples.len(), gyro), (2, vec![1]), "the clip's sample and a frame's, and a reading");
 }
 
+/// A folder of its own for a test's files, which goes with it
+struct Folder(std::path::PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("telemetry-parser-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    /// Writes the file `name` and gives its path
+    fn write(&self, name: &str, data: &[u8]) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, data).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+/// The groups of readings and how many are in each, of the log found beside a video without telemetry of its own
+fn of_sidecar(folder: &Folder, options: InputOptions) -> Vec<(tags_impl::GroupId, usize)> {
+    use tags_impl::{GetWithType, GroupId, TagId, TimeVector3};
+    let video = video_without_telemetry();
+    let path = folder.write("clip.mp4", &video);
+    let input = Input::from_stream_with_options(&mut Cursor::new(&video), video.len() as u64, &path, |_| (), Arc::default(), options).unwrap();
+    let map = input.samples[0].tag_map.as_ref().unwrap();
+    [GroupId::Gyroscope, GroupId::Accelerometer].into_iter()
+        .filter_map(|group| {
+            let readings = map.get(&group)?.get_t(TagId::Data) as Option<&Vec<TimeVector3<f64>>>;
+            Some((group, readings?.len()))
+        }).collect()
+}
+
+fn video_without_telemetry() -> Vec<u8> {
+    Mp4::of("VideoHandler", b"none", Vec::new()).bytes()
+}
+
+#[test]
+fn a_log_beside_the_video_is_read_by_the_callers_options() {
+    use tags_impl::GroupId;
+    let folder = Folder::new("sidecar");
+    let row = |i: u32| format!("{i},{},1,2,3,4,5,6\n", i * 1000);
+    let log = (0..100).map(row).collect::<String>();
+    folder.write("clip.csv", format!("loopIteration,time,gyroADC[0],gyroADC[1],gyroADC[2],accSmooth[0],accSmooth[1],accSmooth[2]\n{log}").as_bytes());
+
+    assert_eq!(of_sidecar(&folder, InputOptions::default()), [(GroupId::Gyroscope, 100), (GroupId::Accelerometer, 100)]);
+    let probe = InputOptions { probe_only: true, ..Default::default() };
+    assert_eq!(of_sidecar(&folder, probe), [(GroupId::Gyroscope, 1), (GroupId::Accelerometer, 1)]);
+    let gyroscope = InputOptions { tag_whitelist: [TagFilter::EntireGroup(GroupId::Gyroscope)].into(), ..Default::default() };
+    assert_eq!(of_sidecar(&folder, gyroscope), [(GroupId::Gyroscope, 100)]);
+}
+
 #[test]
 fn a_file_its_parser_cant_read_is_an_error_that_names_it() {
     // An Insta360 footer that states a trailer larger than the file

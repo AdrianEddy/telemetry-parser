@@ -140,6 +140,7 @@ macro_rules! impl_formats {
                 )*}
                 // If nothing was detected, check if there's a file with the same name but different extension
                 if !options.dont_look_for_sidecar_files {
+                    let probe_only = options.probe_only;
                     if let Some(path) = filepath.as_ref().to_str() {
                         if matches!(ext.as_deref(), Some("mp4" | "mov" | "mkv" | "r3d" | "nev")) {
                             // jsonl first: it carries the full per-frame protobuf telemetry
@@ -148,10 +149,10 @@ macro_rules! impl_formats {
                             for try_ext in ["jsonl", "gcsv", "bbl", "bfl", "csv", "JSONL", "GCSV", "BBL", "BFL", "CSV"] {
                                 if let Some(gyro_path) = filesystem::file_with_extension(path, try_ext) {
                                     if let Ok(mut f) = filesystem::open_file(&gyro_path) {
-                                        let mut input = Self::from_stream(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag)?;
+                                        let mut input = Self::from_stream_with_options(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag, options)?;
                                         // The log is the video's telemetry: its segments are the video's (a
                                         // probe reads none, as above)
-                                        if !options.probe_only {
+                                        if !probe_only {
                                             input.read_video_segment_table(stream, size, &mut f.file, f.size, &gyro_path);
                                         }
                                         return Ok(input);
@@ -161,7 +162,7 @@ macro_rules! impl_formats {
                         }
                         if let Some(gyro_path) = util::find_gcsv_sidecar_for_image_sequence(path, ext.as_deref()) {
                             if let Ok(mut f) = filesystem::open_file(&gyro_path) {
-                                return Self::from_stream(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag);
+                                return Self::from_stream_with_options(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag, options);
                             }
                         }
                     }
