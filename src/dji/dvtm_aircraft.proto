@@ -1,0 +1,46 @@
+/** The video metadata of DJI's camera drones: Air 3, Mini 4 Pro and Mini 5 Pro */
+
+// Not DJI's file: it is written from what these clips hold, and has the fields alone that are known. The clip's and the
+// stream's metadata are those of dvtm_wm169.proto.
+
+syntax = "proto3";
+
+import "dvtm_library.proto";
+
+message ProductMeta {
+    ClipMeta   clip_meta = 1;
+    StreamMeta stream_meta = 2;
+    FrameMeta  frame_meta = 3;
+}
+
+message FrameMeta {
+    FrameMetaHeader   frame_meta_header = 1;
+    // 2: the camera's, with fields of other numbers than in the other schemas (7, 9 to 11, 23, 24, 30 to 33, 37, 38).
+    //    What they are isn't known, so they aren't read
+    FrameMetaOfDrone  drone_frame_meta = 3;
+    FrameMetaOfGimbal gimbal_frame_meta = 4;
+}
+
+/** The aircraft, as the FrameMetaOfDrone of dvtm_eagle4_wa530.proto states it in the same fields. */
+message FrameMetaOfDrone {
+    MetaHeaderOfDevice drone_dev_header = 1;
+    Velocity           velocity = 2;
+    EulerAngle         attitude = 3;
+    GpsBasic           gps = 4;
+    RelativeAltitude   relative_altitude = 5;
+    // 10: not the FcmData that the other schema has there. In some frames of a Mini 4 Pro it has an integer and a float.
+    //     What they are isn't known
+}
+
+/**
+ * The attitude of the camera on its gimbal, once per frame, and not that of the aircraft. Both fields state the same one:
+ * in 54 clips of the three drones they are within 0.25 degrees of each other in 47, and up to 1.6 in a fast turn.
+ */
+message FrameMetaOfGimbal {
+    MetaHeaderOfDevice gimbal_dev_header = 1;
+    EulerAngle         attitude = 3;    /** Applied in the order yaw, pitch, roll. On a Mini 4 Pro that films upright the
+                                            camera's quarter turn isn't in them, and the quaternion has it. */
+    Quaternion         quaternion = 4;  /** From the camera's axes (X the way it looks, Y to the right, Z down) to level
+                                            ones with Z down. Their heading has a zero of the gimbal's own, which isn't
+                                            north: it is 10 to 65 degrees from the aircraft's, and steady in most clips. */
+}

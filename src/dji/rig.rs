@@ -11,6 +11,7 @@
 //! Which slot DJI's own software stitches with, its blend and its masks are
 //! that software's choices, not facts of the file, and are not made here.
 
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use video_types::{geometry::{
     Affine2, Blend, BlendMode, Intrinsics, Lens, LensModel, MAX_MASK_POINTS, MaskPolarity, MaskPoly, Picture,
     Projection, ProjectionKind, Quat, Readout, Rect, ThermalFocal,
@@ -201,16 +202,18 @@ fn calib_to_picture_map(
     Affine2::scale(f64::from(w) / d.width, f64::from(h) / d.height)
 }
 
-/// The schema a product's `CAM meta` packets are written in.
+/// The layout that a clip's telemetry is written in.
 ///
-/// Chosen by **product name**, never by the clip's self-declared
-/// `proto_file_name`: DJI reuses one schema across products under different
-/// declared names, and no `dvtm_AVATA360.proto` or `dvtm_OQ102.proto` exists in
-/// any shipped build. The vendor's own player resolves a plugin by product name
-/// through a plain hash lookup with no fallback, and feeding an Avata 360
-/// packet to the Osmo 360 schema silently yields a clip with no calibration at
-/// all — the two put `pano_dewarp_params` at different field numbers, so the
-/// wire types disagree and the submessage is dropped.
+/// Chosen by **product name** for the 360 cameras, never by the clip's
+/// self-declared `proto_file_name`: DJI reuses one schema across products under
+/// different declared names, and no `dvtm_AVATA360.proto` or `dvtm_OQ102.proto`
+/// exists in any shipped build. The vendor's own player resolves a plugin by
+/// product name through a plain hash lookup with no fallback, and feeding an
+/// Avata 360 packet to the Osmo 360 schema silently yields a clip with no
+/// calibration at all — the two put `pano_dewarp_params` at different field
+/// numbers, so the wire types disagree and the submessage is dropped.
+///
+/// Of a clip whose names say nothing, the frames do ([`Self::of_form`]).
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(crate) enum Schema {
     /// `dvtm_wm169` — the non-360 DJI bodies. No pano dewarp.
@@ -220,25 +223,74 @@ pub(crate) enum Schema {
     Wa530,
     /// The Osmo 360 layout: `pano_dewarp_params` at `StreamMeta` field 6.
     Oq101,
+    /// `dvtm_aircraft` — the camera drones Air 3, Mini 4 Pro and Mini 5 Pro: the
+    /// aircraft where the others have the camera's IMU.
+    Aircraft,
 }
 
 impl Schema {
-    /// `product_name` first; the declared `proto_file_name` only for products
-    /// that are not in the table.
-    pub(crate) fn detect(product_name: &str, proto_file_name: &str) -> Self {
+    /// By `product_name` first, then by the declared `proto_file_name`. `None`
+    /// for names that aren't known.
+    pub(crate) fn named(product_name: &str, proto_file_name: &str) -> Option<Self> {
         match product_name {
-            "Osmo 360" | "DJI Osmo360" => Self::Oq101,
-            "DJI Avata360" | "Osmo 360 II" | "Osmo 360 Air" => Self::Wa530,
-            _ => {
-                if proto_file_name.contains("oq101") || proto_file_name.contains("OQ101") {
-                    Self::Oq101
-                } else if proto_file_name.contains("wa530") || proto_file_name.contains("WA530") {
-                    Self::Wa530
-                } else {
-                    Self::Wm169
-                }
-            }
+            "Osmo 360" | "DJI Osmo360" => return Some(Self::Oq101),
+            "DJI Avata360" | "Osmo 360 II" | "Osmo 360 Air" => return Some(Self::Wa530),
+            _ => {}
         }
+        match proto_file_name.to_ascii_lowercase().as_str() {
+            name if name.contains("oq101") => Some(Self::Oq101),
+            name if name.contains("wa530") => Some(Self::Wa530),
+            name if name.contains("wm169") => Some(Self::Wm169),
+            "dvtm_air3.proto" | "dvtm_wa233.proto" | "dvtm_mini4_pro.proto" | "dvtm_mini5pro.proto" | "dvtm_aircraft.proto" => Some(Self::Aircraft),
+            _ => None,
+        }
+    }
+
+    /// By field 3.3.2 of `sample`: the camera's attitude (two times, then the readings) in the one layout, the
+    /// aircraft's speed (up to three floats) in the other. `None` for a sample that has neither, as a frame has no
+    /// speed while the aircraft stands still: another one of the clip tells.
+    pub(crate) fn of_form(sample: &[u8]) -> Option<Self> {
+        let told_by = field(field(field(sample, 3)?, 3)?, 2)?;
+        let fields: Vec<(u32, WireType)> = Fields(told_by).map(|(number, kind, _)| (number, kind)).collect();
+        let is = |number, kind| fields.contains(&(number, kind));
+        if fields.is_empty() {
+            return None;
+        }
+        if fields.iter().all(|(number, kind)| (1..=3).contains(number) && *kind == WireType::ThirtyTwoBit) {
+            Some(Self::Aircraft)
+        } else {
+            let is_attitude = is(3, WireType::LengthDelimited) || is(1, WireType::Varint) || is(2, WireType::Varint);
+            is_attitude.then_some(Self::Wm169)
+        }
+    }
+}
+
+/// The message in field `wanted` of `message`, the first of them, also where what follows it can't be read.
+pub(crate) fn field(message: &[u8], wanted: u32) -> Option<&[u8]> {
+    Fields(message).find(|(number, ..)| *number == wanted).map(|(.., value)| value)
+}
+
+/// The fields of a protobuf message as far as it can be read: the number, the kind and, of one with a length, the bytes.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Iterator for Fields<'a> {
+    type Item = (u32, WireType, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let (number, kind) = decode_key(&mut self.0).ok()?;
+        let length = match kind {
+            WireType::LengthDelimited => usize::try_from(decode_varint(&mut self.0).ok()?).ok()?,
+            _ => {
+                skip_field(kind, number, &mut self.0, DecodeContext::default()).ok()?;
+                0
+            }
+        };
+        let (value, rest) = self.0.split_at_checked(length)?;
+        self.0 = rest;
+        Some((number, kind, value))
     }
 }
 

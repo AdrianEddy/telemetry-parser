@@ -4,6 +4,7 @@
 pub mod dvtm_wm169;
 pub mod dvtm_eagle4_wa530;
 pub mod dvtm_oq101;
+pub mod dvtm_aircraft;
 pub(crate) mod rig;
 
 use std::io::*;
@@ -36,6 +37,31 @@ struct ClipMetaHeaderProbe {
     proto_file_name: String,
     #[prost(string, tag = "10")]
     product_name: String,
+}
+
+/// The product that the first sample of a clip names, and its product proto file, which its schema is told by. `None`
+/// for a sample without the clip metadata.
+fn declared_names(sample: &[u8]) -> Option<(String, String)> {
+    declared_header(sample).map(|header| (header.product_name, header.proto_file_name))
+}
+
+/// The longest product name that DJI's schema allows
+const LONGEST_NAME: usize = 64;
+
+/// `name`, which a file can state at any length, for a log line.
+fn cut_short(name: &str) -> &str {
+    &name[..name.floor_char_boundary(LONGEST_NAME)]
+}
+
+/// The header of a clip's metadata, whatever can be read of the rest of its sample.
+fn declared_header(sample: &[u8]) -> Option<ClipMetaHeaderProbe> {
+    ClipMetaHeaderProbe::decode(rig::field(rig::field(sample, 1)?, 1)?).ok()
+}
+
+/// `sample`'s clip metadata with what the camera and its schema are called, and nothing else.
+fn named_alone(sample: &[u8]) -> Option<Vec<u8>> {
+    let clip_meta = ClipMetaProbe { clip_meta_header: Some(declared_header(sample)?) };
+    Some(HeaderProbe { clip_meta: Some(clip_meta) }.encode_to_vec())
 }
 
 /// Every moving video track in `ctx`, in track order.
@@ -141,6 +167,19 @@ fn insert_wa530_camera_tags(camera: &dvtm_eagle4_wa530::FrameMetaOfCamera, tag_m
     }
 }
 
+/// The attitude that the camera has on an aircraft's gimbal, once per frame. Not the motion that is left in the picture
+/// (`GroupId::Quaternion`): the gimbal has taken that out.
+fn insert_gimbal_attitude(gimbal: &dvtm_aircraft::FrameMetaOfGimbal, t: f64, tag_map: &mut GroupedTagMap, options: &crate::InputOptions) {
+    let Some(ref q) = gimbal.quaternion else { return };
+    let v = crate::tags_impl::Quaternion { w: q.quaternion_w as f64, x: q.quaternion_x as f64, y: q.quaternion_y as f64, z: q.quaternion_z as f64 };
+    // A field left empty is no attitude
+    if (v.norm_squared() - 1.0).abs() < 0.01 {
+        insert_tag(tag_map, tag!(parsed GroupId::CameraOrientation, TagId::Custom("Quaternion".into()),
+            "Camera attitude on the gimbal, from its axes (X forward, Y right, Z down) to level ones (Z down) whose heading has a zero of its own",
+            Vec_TimeQuaternion_f64, |v| format!("{:?}", v), vec![TimeQuaternion { t, v }], vec![]), options);
+    }
+}
+
 fn insert_dji_color_mode(color_mode: i32, tag_map: &mut GroupedTagMap, options: &crate::InputOptions) {
     insert_tag(
         tag_map,
@@ -240,17 +279,15 @@ impl Dji {
         let mut inv = false;
 
         let mut which_proto: Option<Schema> = None;
-        let mut product_name = String::new();
         let mut rig_pairs: Vec<rig::Pair> = Vec::new();
         let mut extri_lens_mode = 0i32;
         let mut pano_readout_ms = None;
         let mut held_imu: Vec<HeldImu> = Vec::new();
         let mut held_quaternions: Vec<HeldQuaternions> = Vec::new();
 
-        macro_rules! handle_parsed {
-            ($info:ident, $parsed:expr, $imu:ident => $attitude:expr, $raw:expr) => {
-                let mut tag_map = GroupedTagMap::new();
-
+        // What the first sample says of the clip
+        macro_rules! handle_clip {
+            ($parsed:expr, $tag_map:ident) => {
                 if let Some(ref clip) = $parsed.clip_meta {
                     clip_meta_read = true;
                     self.model              = clip.clip_meta_header       .as_ref().map(|h| h.product_name.replace("DJI ", ""));
@@ -268,27 +305,42 @@ impl Dji {
                     let v = serde_json::to_value(&clip).map_err(|_| Error::new(ErrorKind::Other, "Serialize error"));
                     if let Ok(vv) = v {
                         log::debug!("Metadata: {:?}", &vv);
-                        insert_tag(&mut tag_map, tag!(parsed GroupId::Default, TagId::Metadata, "Metadata", Json, |v| serde_json::to_string(v).unwrap(), vv, vec![]), &options);
+                        insert_tag(&mut $tag_map, tag!(parsed GroupId::Default, TagId::Metadata, "Metadata", Json, |v| serde_json::to_string(v).unwrap(), vv, vec![]), &options);
                     }
                     if let Some(ref stream) = $parsed.stream_meta {
                         if let Some(ref meta) = stream.video_stream_meta {
                             fps = meta.framerate as f64;
                         }
-                        insert_tag(&mut tag_map, message_tag("StreamMetadata", "Stream metadata", stream), &options);
+                        insert_tag(&mut $tag_map, message_tag("StreamMetadata", "Stream metadata", stream), &options);
                     }
                 }
+            };
+        }
+
+        // The frame's time on the camera's clock, and that from the first frame's
+        macro_rules! handle_frame {
+            ($info:ident, $frame:ident, $tag_map:ident) => {{
+                let frame_ts = $frame.frame_meta_header.as_ref().map_or(0, |header| header.frame_timestamp) as i64;
+                // The frames are timed from the first one, whichever entry of the track holds it, which is at its own
+                // time in the video: after a first entry the track didn't deliver, the frames aren't a frame early
+                let (first_frame_ts, _) = *first_timestamp.get_or_insert((frame_ts, $info.timestamp_ms));
+                let frame_relative_ts = frame_ts - first_frame_ts;
+                frames.push(timing::Frame { sample: $info.sample_index, ms: $info.timestamp_ms, us: frame_relative_ts });
+                // The whole frame, raw: its camera and IMU metadata beyond the tags below (Gyroflow skips the group)
+                insert_tag(&mut $tag_map, message_tag("FrameMetadata", "Frame metadata", $frame), &options);
+                (frame_ts, frame_relative_ts)
+            }};
+        }
+
+        macro_rules! handle_parsed {
+            ($info:ident, $parsed:expr, $imu:ident => $attitude:expr, $raw:expr) => {
+                let mut tag_map = GroupedTagMap::new();
+                handle_clip!($parsed, tag_map);
 
                 let three_sixty = matches!(which_proto, Some(Schema::Oq101 | Schema::Wa530));
 
                 if let Some(ref frame) = $parsed.frame_meta {
-                    let frame_ts = frame.frame_meta_header.as_ref().unwrap().frame_timestamp as i64;
-                    // The frames are timed from the first one, whichever entry of the track holds it, which is at its own
-                    // time in the video: after a first entry the track didn't deliver, the frames aren't a frame early
-                    let (first_frame_ts, _) = *first_timestamp.get_or_insert((frame_ts, $info.timestamp_ms));
-                    let frame_relative_ts = frame_ts - first_frame_ts;
-                    frames.push(timing::Frame { sample: $info.sample_index, ms: $info.timestamp_ms, us: frame_relative_ts });
-                    // The whole frame, raw: its camera and IMU metadata beyond the tags below (Gyroflow skips the group)
-                    insert_tag(&mut tag_map, message_tag("FrameMetadata", "Frame metadata", frame), &options);
+                    let (frame_ts, frame_relative_ts) = handle_frame!($info, frame, tag_map);
 
                     if let Some(ref camera) = frame.camera_frame_meta {
                         if let Some(ref iso) = camera.iso {
@@ -429,70 +481,121 @@ impl Dji {
             };
         }
 
-        // A sample in the clip's product schema
-        macro_rules! handle_sample {
-            ($info:ident, $data:expr) => {
-                match which_proto {
-                    None => { },
-                    Some(Schema::Wm169) => match dvtm_wm169::ProductMeta::decode($data) {
-                        Ok(parsed) => { handle_parsed!($info, parsed, imu => imu.imu_attitude_after_fusion.as_ref(), None); },
-                        Err(e) => { log::warn!("Failed to parse protobuf: {:?}", e); }
-                    },
-                    Some(Schema::Wa530) => match dvtm_eagle4_wa530::ProductMeta::decode($data) {
-                        Ok(parsed) => {
-                            handle_pano!(parsed);
-                            handle_parsed!($info, parsed, imu => imu.imu_single_attitude_after_fusion.as_ref()
-                                .or_else(|| imu.imu_attitude_after_fusion.as_ref().and_then(|m| m.current_frame.as_ref())),
-                                imu.imu_raw_attitude.as_ref().filter(|r| !r.imu_raw_data.is_empty()).map(|r| (r.timestamp, r.imu_raw_data.iter()
-                                    .map(|s| [s.gyro_x, s.gyro_y, s.gyro_z, s.acc_x, s.acc_y, s.acc_z]).collect())));
-                            // `handle_parsed!` pushed this frame's sample last
-                            if let Some(tag_map) = samples.last_mut().and_then(|s| s.tag_map.as_mut()) {
-                                if let Some(cm) = parsed
-                                    .stream_meta
-                                    .as_ref()
-                                    .and_then(|s| s.camera_stream_meta.as_ref())
-                                    .and_then(|c| c.color_mode.as_ref())
-                                {
-                                    insert_dji_color_mode(cm.color_mode, tag_map, &options);
-                                }
-                                if let Some(camera) = parsed.frame_meta.as_ref().and_then(|f| f.camera_frame_meta.as_ref()) {
-                                    insert_wa530_camera_tags(camera, tag_map, &options);
-                                }
-                            }
-                        },
-                        Err(e) => { log::warn!("Failed to parse protobuf: {:?}", e); }
-                    },
-                    Some(Schema::Oq101) => match dvtm_oq101::ProductMeta::decode($data) {
-                        Ok(parsed) => {
-                            handle_pano!(parsed);
-                            handle_parsed!($info, parsed, imu => imu.imu_attitude_after_fusion.as_ref().and_then(|m| m.current_frame.as_ref()), None);
-                            if let Some(tag_map) = samples.last_mut().and_then(|s| s.tag_map.as_mut()) {
-                                insert_oq101_tags(&parsed, tag_map, &options);
-                            }
-                        },
-                        Err(e) => { log::warn!("Failed to parse protobuf: {:?}", e); }
-                    },
-                }
-            };
-        }
+        // How many samples the track gave, how many of them can't be read, and why the first of these can't
+        let (mut delivered, mut unread, mut first_error) = (0usize, 0usize, None);
 
-        let ctx = util::get_metadata_track_samples(stream, size, true, |mut info: SampleInfo, data: &[u8], file_position: u64, _video_md: Option<&VideoMetadata>| {
+        // Reads a sample in the clip's schema. Whether there is anything in it
+        let mut read = |mut info: SampleInfo, data: &[u8], schema: Schema| -> bool {
+            which_proto = Some(schema);
+            let error = match schema {
+                Schema::Wm169 => match dvtm_wm169::ProductMeta::decode(data) {
+                    Ok(parsed) => { handle_parsed!(info, parsed, imu => imu.imu_attitude_after_fusion.as_ref(), None); return true; },
+                    Err(e) => e
+                },
+                Schema::Wa530 => match dvtm_eagle4_wa530::ProductMeta::decode(data) {
+                    Ok(parsed) => {
+                        handle_pano!(parsed);
+                        handle_parsed!(info, parsed, imu => imu.imu_single_attitude_after_fusion.as_ref()
+                            .or_else(|| imu.imu_attitude_after_fusion.as_ref().and_then(|m| m.current_frame.as_ref())),
+                            imu.imu_raw_attitude.as_ref().filter(|r| !r.imu_raw_data.is_empty()).map(|r| (r.timestamp, r.imu_raw_data.iter()
+                                .map(|s| [s.gyro_x, s.gyro_y, s.gyro_z, s.acc_x, s.acc_y, s.acc_z]).collect())));
+                        // `handle_parsed!` pushed this frame's sample last
+                        if let Some(tag_map) = samples.last_mut().and_then(|s| s.tag_map.as_mut()) {
+                            if let Some(cm) = parsed
+                                .stream_meta
+                                .as_ref()
+                                .and_then(|s| s.camera_stream_meta.as_ref())
+                                .and_then(|c| c.color_mode.as_ref())
+                            {
+                                insert_dji_color_mode(cm.color_mode, tag_map, &options);
+                            }
+                            if let Some(camera) = parsed.frame_meta.as_ref().and_then(|f| f.camera_frame_meta.as_ref()) {
+                                insert_wa530_camera_tags(camera, tag_map, &options);
+                            }
+                        }
+                        return true;
+                    },
+                    Err(e) => e
+                },
+                Schema::Oq101 => match dvtm_oq101::ProductMeta::decode(data) {
+                    Ok(parsed) => {
+                        handle_pano!(parsed);
+                        handle_parsed!(info, parsed, imu => imu.imu_attitude_after_fusion.as_ref().and_then(|m| m.current_frame.as_ref()), None);
+                        if let Some(tag_map) = samples.last_mut().and_then(|s| s.tag_map.as_mut()) {
+                            insert_oq101_tags(&parsed, tag_map, &options);
+                        }
+                        return true;
+                    },
+                    Err(e) => e
+                },
+                Schema::Aircraft => match dvtm_aircraft::ProductMeta::decode(data) {
+                    Ok(parsed) => {
+                        let mut tag_map = GroupedTagMap::new();
+                        handle_clip!(parsed, tag_map);
+                        if let Some(ref frame) = parsed.frame_meta {
+                            handle_frame!(info, frame, tag_map);
+                            if let Some(ref gimbal) = frame.gimbal_frame_meta {
+                                insert_gimbal_attitude(gimbal, info.timestamp_ms, &mut tag_map, &options);
+                            }
+                        }
+                        info.tag_map = Some(tag_map);
+                        samples.push(info);
+                        return true;
+                    }
+                    Err(e) => e
+                },
+            };
+            unread += 1;
+            first_error.get_or_insert(error);
+            // What the camera is called can be told all the same
+            let Some(named) = named_alone(data).and_then(|named| dvtm_wm169::ProductMeta::decode(named.as_slice()).ok()) else { return false };
+            let mut tag_map = GroupedTagMap::new();
+            handle_clip!(named, tag_map);
+            samples.push(SampleInfo { tag_map: Some(tag_map), ..info });
+            true
+        };
+
+        let mut names = (String::new(), String::new());
+        let mut told: Option<Schema> = None;
+        // The samples ahead of the one that tells the layout, of a clip whose names don't. Of a clip that hasn't told it by
+        // then, which no camera's is known to be, the rest is read as it comes
+        const HELD: usize = 32 << 20;
+        let mut held: Vec<(SampleInfo, Vec<u8>)> = Vec::new();
+        let mut held_size = 0;
+        let ctx = util::get_metadata_track_samples(stream, size, true, |info: SampleInfo, data: &[u8], file_position: u64, _video_md: Option<&VideoMetadata>| {
             if size > 0 {
                 progress_cb(file_position as f64 / size as f64);
             }
 
-            if which_proto.is_none() {
-                let header = HeaderProbe::decode(data).ok()
-                    .and_then(|h| h.clip_meta?.clip_meta_header)
-                    .unwrap_or_default();
-                product_name = header.product_name.clone();
-                let schema = Schema::detect(&header.product_name, &header.proto_file_name);
-                log::debug!("Product {:?} declares {:?}, parsing with {schema:?}", header.product_name, header.proto_file_name);
-                which_proto = Some(schema);
+            delivered += 1;
+            if delivered == 1 {
+                names = declared_names(data).unwrap_or_default();
+                told = Schema::named(&names.0, &names.1);
             }
-            handle_sample!(info, data);
-            util::enough_when(options.probe_only && !samples.is_empty())
+            told = told.or_else(|| Schema::of_form(data)).or((held_size > HELD).then_some(Schema::Wm169));
+            let Some(schema) = told else {
+                if options.probe_only {
+                    return util::enough_when(read(info, data, Schema::Wm169));
+                }
+                held_size += data.len();
+                held.push((info, data.to_vec()));
+                return ControlFlow::Continue(());
+            };
+            for (info, data) in std::mem::take(&mut held) {
+                read(info, &data, schema);
+            }
+            util::enough_when(read(info, data, schema) && options.probe_only)
         }, cancel_flag)?;
+        // None of them tells. What is read in this one is the same in the other
+        for (info, data) in held {
+            read(info, &data, Schema::Wm169);
+        }
+        let (product_name, proto_file) = (cut_short(&names.0), cut_short(&names.1));
+        log::debug!("Product {product_name:?} declares {proto_file:?}, parsed with {which_proto:?}");
+        if unread > 0 {
+            let why = first_error.map(|e| e.to_string()).unwrap_or_default();
+            log::warn!("DJI: {unread} of the {delivered} telemetry samples of this {product_name:?} ({proto_file:?}, read as {which_proto:?}) can't be read, the first of them because: {why}");
+        }
 
         // The frames are timed by the camera's frame clock, the rate of their own timestamps, and the video's exact frame
         // rate. The stated rates are single-precision floats, of the nominal video rate and of a sensor rate the camera
@@ -509,7 +612,7 @@ impl Dji {
                 log::warn!("DJI: the clip metadata, which only the first sample of the track has, is missing (the sample is empty or damaged): there's no lens profile, sensor readout time or camera model");
             } else {
                 // The product schema is chosen by the product the clip metadata names
-                let schema = if product_name.is_empty() { ": without the product it names, they're read in the schema of DJI's single-lens cameras, and a 360 camera writes another" } else { "" };
+                let schema = if product_name.is_empty() { ": without the product it names, a 360 camera's schema can't be told" } else { "" };
                 log::warn!("DJI: the clip metadata, which only the first sample of the track has, is missing (the sample is empty or damaged), and none of the frames could be read{schema}");
             }
         }
@@ -583,7 +686,7 @@ impl Dji {
             && let Some(sample) = samples.first_mut()
             && let Some(ref mut tag_map) = sample.tag_map
             && let Some(camera_rig) = rig::camera_rig(
-                &product_name,
+                &names.0,
                 &rig_pairs,
                 extri_lens_mode,
                 &video_tracks,
@@ -745,13 +848,8 @@ pub fn probe_color_mode<T: Read + Seek>(stream: &mut T, size: u64) -> Option<(St
         stream.seek(SeekFrom::Start(start)).ok()?;
         stream.read_exact(&mut data).ok()?;
 
-        let Some(header) = HeaderProbe::decode(data.as_slice())
-            .ok()
-            .and_then(|h| h.clip_meta?.clip_meta_header)
-        else {
-            continue;
-        };
-        let schema = Schema::detect(&header.product_name, &header.proto_file_name);
+        let Some((product_name, proto_file_name)) = declared_names(&data) else { continue };
+        let schema = Schema::named(&product_name, &proto_file_name).unwrap_or(Schema::Wm169);
         let color_mode = match schema {
             Schema::Oq101 => dvtm_oq101::ProductMeta::decode(data.as_slice())
                 .ok()
@@ -761,11 +859,15 @@ pub fn probe_color_mode<T: Read + Seek>(stream: &mut T, size: u64) -> Option<(St
                 .ok()
                 .and_then(|p| p.stream_meta?.camera_stream_meta?.color_mode)
                 .map(|c| c.color_mode),
-            Schema::Wm169 => None,
+            Schema::Wm169 | Schema::Aircraft => None,
         };
         if let Some(cm) = color_mode {
-            return Some((header.product_name, cm));
+            return Some((product_name, cm));
         }
     }
     None
 }
+
+#[cfg(test)]
+#[path = "aircraft_tests.rs"]
+mod aircraft_tests;
