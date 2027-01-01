@@ -21,8 +21,9 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
     stream.read_exact(&mut buf[0..512])?;
     let mut d = std::io::Cursor::new(&buf);
 
-    let brand = unsafe { std::str::from_utf8_unchecked(&buf[0..12]) };
-    let version = unsafe { std::str::from_utf8_unchecked(&buf[12..16]) };
+    // Only named, so a damaged name is no reason to refuse the readings
+    let brand = String::from_utf8_lossy(&buf[0..12]);
+    let version = String::from_utf8_lossy(&buf[12..16]);
     let _product_id = &buf[16..36];
     let _product_sn = &buf[36..52];
 
@@ -186,7 +187,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
     util::insert_tag(&mut map, tag!(parsed GroupId::Quaternion,   TagId::Data, "Quaternion data",   Vec_TimeQuaternion_f64,  |v| format!("{:?}", v), quat, vec![]), &options);
     util::insert_tag(&mut map, tag!(parsed GroupId::Default, TagId::Metadata, "Metadata", Json, |v| serde_json::to_string(v).unwrap(), metadata, vec![]), &options);
 
-    Ok(vec![util::log_sample(first_timestamp, last_timestamp, map)])
+    Ok(vec![util::log_sample(first_timestamp, last_timestamp.max(first_timestamp), map)])
 }
 
 fn checksum<T: Read + Seek>(stream: &mut T, item_size: u64) -> Result<Cursor<Vec<u8>>> {

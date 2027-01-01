@@ -427,7 +427,7 @@ fn a_file_its_parser_cant_read_is_an_error_that_names_it() {
 #[test]
 fn a_file_of_no_known_format_is_an_error() {
     let error = parse(&[7; 4096], "clip.mp4", false, &Arc::default(), |_| ()).err().unwrap();
-    assert_eq!(error.to_string(), "Unsupported file format");
+    assert_eq!((error.kind(), error.to_string().as_str()), (ErrorKind::Unsupported, "Unsupported file format"));
 }
 
 /// A phone's app writes a file per sensor, the gyroscope's calibrated and as it came: the latter is taken where it has readings
@@ -509,4 +509,23 @@ fn a_logs_length_is_in_milliseconds() {
         stated += 1;
     }
     assert_eq!(stated, 10);
+}
+
+/// The text of a SenseFlow's header names the device; its readings don't depend on it
+#[test]
+fn a_damaged_name_in_a_senseflows_header_costs_no_reading() {
+    use tags_impl::{GetWithType, GroupId, TagId};
+    let mut header = [&b"SenseFlow\xff  1\xfe\xff2"[..], &[0; 496]].concat();
+    header[92] = 200; // Hz
+    // A gyroscope's reading: its mark, what it holds, the values and their sum
+    let packet = [0xaa, 0x55, 0b10, 1, 0, 2, 0, 3, 0, 6];
+    for packets in [0, 3] {
+        let file = [&header[..], &packet.repeat(packets)].concat();
+        let input = parse(&file, "log.bin", false, &Arc::default(), |_| ()).unwrap();
+        assert_eq!((input.parser_name(), gyroscope_readings(&input).len()), ("SenseFlow", packets));
+        let named = input.samples[0].tag_map.as_ref().unwrap()[&GroupId::Default].get_t(TagId::Metadata) as Option<&serde_json::Value>;
+        let named = named.unwrap();
+        assert_eq!((named["brand"].as_str(), named["version"].as_str()), (Some("SenseFlow\u{fffd}  "), Some("1\u{fffd}\u{fffd}2")));
+        assert!(input.samples[0].duration_ms >= 0.0, "{packets} packets");
+    }
 }

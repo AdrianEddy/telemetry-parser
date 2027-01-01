@@ -81,7 +81,8 @@ macro_rules! impl_formats {
             pub fn from_stream<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>) -> Result<Input> {
                 Self::from_stream_with_options(stream, size, filepath, progress_cb, cancel_flag, InputOptions::default())
             }
-            /// Reads the telemetry of the file. An error for one of no format a parser reads, for one its parser or `stream` can't read,
+            /// Reads the telemetry of the file. An error for one of no format a parser reads (of kind
+            /// [`ErrorKind::Unsupported`]: the file has no telemetry known here), for one its parser or `stream` can't read,
             /// and, of kind [`ErrorKind::Interrupted`], once `cancel_flag` is set. The flag is only read: it's the
             /// caller's alone to set, also when the parse ends early by itself (`InputOptions::probe_only`)
             pub fn from_stream_with_options<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
@@ -178,7 +179,7 @@ macro_rules! impl_formats {
                         }
                     }
                 }
-                return Err(Error::new(ErrorKind::Other, "Unsupported file format"));
+                return Err(Error::new(ErrorKind::Unsupported, "Unsupported file format"));
             }
             /// The segment table of the file (`segment_table`), when it has one that is valid for it
             pub fn segment_table(&self) -> Option<&segment_table::SegmentTable> {
