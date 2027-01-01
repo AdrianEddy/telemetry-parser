@@ -228,22 +228,49 @@ pub(crate) enum Schema {
     Aircraft,
 }
 
+/// The cameras whose clips have a layout by the name the clip gives its camera.
+const BY_PRODUCT: &[(&str, Schema)] = &[
+    ("Osmo 360", Schema::Oq101),
+    ("DJI Osmo360", Schema::Oq101),
+    ("DJI Avata360", Schema::Wa530),
+    ("Osmo 360 II", Schema::Wa530),
+    ("Osmo 360 Air", Schema::Wa530),
+];
+
+/// The layouts by what is in the name of the schema file, in lower case, that the clip declares.
+const BY_PROTO_FILE: &[(&str, Schema)] = &[
+    ("oq101", Schema::Oq101),
+    ("wa530", Schema::Wa530),
+    ("wm169", Schema::Wm169),
+    ("dvtm_air3.proto", Schema::Aircraft),
+    ("dvtm_wa233.proto", Schema::Aircraft),
+    ("dvtm_mini4_pro.proto", Schema::Aircraft),
+    ("dvtm_mini5pro.proto", Schema::Aircraft),
+    ("dvtm_aircraft.proto", Schema::Aircraft),
+];
+
+/// The names by which the layout of a DJI clip's telemetry is known: a camera's name and a schema file's, one of them
+/// empty, each with the name of the layout. For a program that reads these clips by a table of its own, to check it
+/// against this one.
+pub fn layouts_by_name() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    let name = |schema: Schema| match schema {
+        Schema::Wm169 => "wm169",
+        Schema::Wa530 => "wa530",
+        Schema::Oq101 => "oq101",
+        Schema::Aircraft => "aircraft",
+    };
+    let products = BY_PRODUCT.iter().map(move |&(product, schema)| (product, "", name(schema)));
+    products.chain(BY_PROTO_FILE.iter().map(move |&(file, schema)| ("", file, name(schema))))
+}
+
 impl Schema {
     /// By `product_name` first, then by the declared `proto_file_name`. `None`
     /// for names that aren't known.
     pub(crate) fn named(product_name: &str, proto_file_name: &str) -> Option<Self> {
-        match product_name {
-            "Osmo 360" | "DJI Osmo360" => return Some(Self::Oq101),
-            "DJI Avata360" | "Osmo 360 II" | "Osmo 360 Air" => return Some(Self::Wa530),
-            _ => {}
-        }
-        match proto_file_name.to_ascii_lowercase().as_str() {
-            name if name.contains("oq101") => Some(Self::Oq101),
-            name if name.contains("wa530") => Some(Self::Wa530),
-            name if name.contains("wm169") => Some(Self::Wm169),
-            "dvtm_air3.proto" | "dvtm_wa233.proto" | "dvtm_mini4_pro.proto" | "dvtm_mini5pro.proto" | "dvtm_aircraft.proto" => Some(Self::Aircraft),
-            _ => None,
-        }
+        let proto_file_name = proto_file_name.to_ascii_lowercase();
+        let by_product = BY_PRODUCT.iter().find(|(name, _)| *name == product_name);
+        let known = by_product.or_else(|| BY_PROTO_FILE.iter().find(|(name, _)| proto_file_name.contains(name)));
+        known.map(|(_, schema)| *schema)
     }
 
     /// By field 3.3.2 of `sample`: the camera's attitude (two times, then the readings) in the one layout, the

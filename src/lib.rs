@@ -35,6 +35,8 @@ pub mod filesystem;
 mod mxf;
 
 pub use dji::probe_color_mode as probe_dji_color_mode;
+#[doc(hidden)]
+pub use dji::rig::layouts_by_name as dji_layouts_by_name;
 
 use std::io::*;
 use std::ops::ControlFlow;

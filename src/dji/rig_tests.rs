@@ -311,3 +311,15 @@ fn leading_thumbnail_track_is_ignored_for_both_dims_and_video_frame_rate() {
     let fps = super::super::video_frame_rate(&ctx).expect("video fps");
     assert!((fps - 30_000.0 / 1001.0).abs() < 1e-6, "got {fps}");
 }
+
+/// What is told to another program is what this one reads by.
+#[test]
+fn a_name_has_the_layout_that_is_told_of_it() {
+    let names: Vec<_> = layouts_by_name().collect();
+    for &(product, file, layout) in &names {
+        let schema = Schema::named(product, &file.to_uppercase()).map(|schema| format!("{schema:?}").to_lowercase());
+        assert_eq!(schema.as_deref(), Some(layout), "{product:?} {file:?}");
+    }
+    assert!(names.contains(&("Osmo 360", "", "oq101")) && names.contains(&("", "dvtm_air3.proto", "aircraft")));
+    assert_eq!(Schema::named("DJI FC8183", "*.proto"), None);
+}
