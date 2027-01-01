@@ -53,7 +53,7 @@ const OVERLAPPING_EAC: &str = "EACO";
 /// `picture` is the coded size of ONE video track — both strips are the same
 /// size, and the face windows are laid out across it.
 pub(crate) fn camera_rig(devices: &[Device], picture: (u32, u32)) -> Option<CameraRig> {
-    let global = udta::device(devices, "Global Settings")?;
+    let global = udta::device(devices, udta::GLOBAL)?;
     let projection = udta::text(global, b"PRJT")?;
     if projection != OVERLAPPING_EAC {
         log::warn!("This GoPro clip declares projection {projection:?}, which this build does not render.");
@@ -63,7 +63,8 @@ pub(crate) fn camera_rig(devices: &[Device], picture: (u32, u32)) -> Option<Came
     // meaning is unknown and which nothing here needs.
     let pmod = udta::u32s(global, b"PMOD")?;
     let (&overlap, &pre_scale, &post_scale) = (pmod.first()?, pmod.get(1)?, pmod.get(2)?);
-    let model = udta::text(global, b"MINF").filter(|m| !m.is_empty())?;
+    // Only these bodies write the projection
+    let model = udta::text(global, b"MINF").filter(|m| !m.is_empty()).unwrap_or_else(|| "Max".into());
 
     let faces = face_windows(picture, overlap, pre_scale, post_scale)?;
     Some(CameraRig {

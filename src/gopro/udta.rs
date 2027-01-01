@@ -15,7 +15,10 @@ use std::io::{Cursor, Seek, SeekFrom};
 
 use crate::tags_impl::{GetWithType, GroupId, TagId, TagMap, TimeVector3, Vector3};
 
+use crate::rig::CameraRig;
+
 use super::klv::KLV;
+use super::{eac, fusion};
 
 /// One `DEVC` of the box: the name it gives itself, and everything under it.
 pub(crate) struct Device {
@@ -51,7 +54,7 @@ pub(crate) fn devices(gpmf: &[u8], options: &crate::InputOptions) -> Vec<Device>
         }
         let Ok(mut map) = super::GoPro::parse_metadata(payload, GroupId::Default, true, options) else { continue };
         let Some(tags) = map.remove(&GroupId::Default) else { continue };
-        let name = (tags.get_t(TagId::Name) as Option<&String>).map(|s| s.trim().to_owned()).unwrap_or_default();
+        let name = (tags.get_t(TagId::Name) as Option<&String>).map(|s| trimmed(s)).unwrap_or_default();
         out.push(Device { name, tags });
     }
     out
@@ -61,6 +64,34 @@ pub(crate) fn devices(gpmf: &[u8], options: &crate::InputOptions) -> Vec<Device>
 pub(crate) fn device<'a>(devices: &'a [Device], name: &str) -> Option<&'a TagMap> {
     devices.iter().find(|d| d.name == name).map(|d| &d.tags)
 }
+
+/// The rig of the clip at `path`, whose video tracks are `picture` in size, by its box `gpmf`. `None` for a clip that isn't
+/// a 360 one.
+///
+/// A Fusion's model and the readout of its frames are those of the camera's settings. Other devices of the box can have
+/// the same keys.
+pub(crate) fn camera_rig(
+    gpmf: &[u8],
+    path: Option<&std::path::Path>,
+    picture: (u32, u32),
+    options: &crate::InputOptions,
+) -> Option<CameraRig> {
+    let devices = devices(gpmf, options);
+    eac::camera_rig(&devices, picture).or_else(|| {
+        let settings = device(&devices, GLOBAL);
+        let model = settings.and_then(|settings| text(settings, b"MINF")).filter(|model| !model.is_empty());
+        let readout = settings.and_then(|settings| settings.get_t(id(b"SROT")) as Option<&f32>).filter(|ms| ms.is_finite());
+        fusion::camera_rig(&devices, model.as_deref(), path, picture, crate::rig::readout(readout.map(|ms| f64::from(*ms))))
+    })
+}
+
+/// A text without its padding. It ends at a NUL: a camera leaves what it had in memory behind it.
+fn trimmed(text: &str) -> String {
+    text.split('\0').next().unwrap_or_default().trim().to_owned()
+}
+
+/// The camera's settings, which its model (`MINF`) and the readout of a frame (`SROT`) are in.
+pub(crate) const GLOBAL: &str = "Global Settings";
 
 fn id(key: &[u8; 4]) -> TagId {
     TagId::Unknown(u32::from_be_bytes(*key))
@@ -141,7 +172,7 @@ pub(crate) fn i16s(tags: &TagMap, key: &[u8; 4]) -> Option<Vec<i32>> {
 
 /// A key's text — a `c` string or an `F` fourcc.
 pub(crate) fn text(tags: &TagMap, key: &[u8; 4]) -> Option<String> {
-    (tags.get_t(id(key)) as Option<&String>).map(|s| s.trim_end_matches(['\0', ' ']).to_owned())
+    (tags.get_t(id(key)) as Option<&String>).map(|s| trimmed(s))
 }
 
 /// Assembling a `udta` `GPMF` stream, for the tests of the two modules that
@@ -193,3 +224,7 @@ pub(crate) mod build {
         devices.concat()
     }
 }
+
+#[cfg(test)]
+#[path = "udta_tests.rs"]
+mod tests;

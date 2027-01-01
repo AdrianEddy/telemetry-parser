@@ -264,18 +264,7 @@ impl GoPro {
         // id), and a rig-shaped object there would deserialise into an empty
         // lens profile downstream and then suppress the lens-database lookup.
         if let (Some(gpmf), Some(dim)) = (self.udta_gpmf.as_deref(), video_dim) {
-            let devices = udta::devices(gpmf, &options);
-            let rig = eac::camera_rig(&devices, dim)
-                .or_else(|| {
-                    fusion::camera_rig(
-                        &devices,
-                        self.model.as_deref(),
-                        self.path.as_deref(),
-                        dim,
-                        crate::rig::readout(self.frame_readout_time),
-                    )
-                });
-            if let Some(camera_rig) = rig {
+            if let Some(camera_rig) = udta::camera_rig(gpmf, self.path.as_deref(), dim, &options) {
                 if samples.is_empty() {
                     samples.push(SampleInfo { tag_map: Some(GroupedTagMap::default()), ..Default::default() });
                 }
