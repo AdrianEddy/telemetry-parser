@@ -38,6 +38,41 @@ struct ClipMetaHeaderProbe {
     product_name: String,
 }
 
+/// Every moving video track in `ctx`, in track order.
+///
+/// Cover-art / thumbnail video tracks (single-frame still tracks alongside
+/// multi-frame video tracks) are excluded so a leading thumbnail never supplies
+/// the clip's frame rate or inflates the video track count for `.LRF` / `.OSV`.
+fn moving_video_tracks(ctx: &mp4parse::MediaContext) -> Vec<&mp4parse::Track> {
+    let all: Vec<(&mp4parse::Track, u64)> = ctx
+        .tracks
+        .iter()
+        .filter(|x| x.track_type == mp4parse::TrackType::Video)
+        .map(|x| {
+            let samples: u64 = x
+                .stts
+                .as_ref()
+                .map(|s| s.samples.iter().map(|e| u64::from(e.sample_count)).sum())
+                .unwrap_or(0);
+            (x, samples)
+        })
+        .collect();
+    let has_multi_frame = all.iter().any(|&(_, n)| n > 1);
+    all.into_iter()
+        .filter(|&(_, n)| !has_multi_frame || n > 1)
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// Coded `(width, height)` of every moving video track in `ctx`, in track order.
+fn moving_video_track_dims(ctx: &mp4parse::MediaContext) -> Vec<(u32, u32)> {
+    moving_video_tracks(ctx)
+        .into_iter()
+        .filter_map(|x| x.tkhd.as_ref())
+        .map(|tkhd| (tkhd.width >> 16, tkhd.height >> 16))
+        .collect()
+}
+
 /// The video's frame rate as its track's time-to-sample table gives it: its timescale over the frames' duration
 /// ([`timing::frame_duration`]), a ratio of integers, such as 60000/1001 for 59.94 fps. A frame the camera dropped doesn't
 /// move it: the frame before the gap lasts two frames or more, and the frames' average rate on such a 59.94 fps clip is
@@ -45,7 +80,7 @@ struct ClipMetaHeaderProbe {
 /// it. The rate the clip metadata states is a single-precision float of the nominal rate, 59.939998626708984 there, 1.03
 /// ppm off
 pub(crate) fn video_frame_rate(ctx: &mp4parse::MediaContext) -> Option<f64> {
-    let track = ctx.tracks.iter().find(|x| x.track_type == mp4parse::TrackType::Video)?;
+    let track = moving_video_tracks(ctx).into_iter().next()?;
     let timescale = track.timescale?.0;
     let table: Vec<(u32, u32)> = track.stts.as_ref()?.samples.iter().map(|s| (s.sample_count, s.sample_delta)).collect();
     let duration = timing::frame_duration(&table)?;
@@ -106,6 +141,44 @@ fn insert_wa530_camera_tags(camera: &dvtm_eagle4_wa530::FrameMetaOfCamera, tag_m
     }
 }
 
+fn insert_dji_color_mode(color_mode: i32, tag_map: &mut GroupedTagMap, options: &crate::InputOptions) {
+    insert_tag(
+        tag_map,
+        tag!(parsed GroupId::Colors, TagId::Custom("DjiColorMode".into()), "DJI color mode", i32, |v| v.to_string(), color_mode, vec![]),
+        options,
+    );
+}
+
+fn insert_oq101_tags(parsed: &dvtm_oq101::ProductMeta, tag_map: &mut GroupedTagMap, options: &crate::InputOptions) {
+    if let Some(cm) = parsed.stream_meta.as_ref().and_then(|s| s.color_mode.as_ref()) {
+        insert_dji_color_mode(cm.color_mode, tag_map, options);
+    }
+    if let Some(f) = parsed.clip_meta.as_ref().and_then(|c| c.f_number.as_ref())
+        && let &[num, den] = f.f_number.as_slice()
+        && num > 0
+        && den > 0
+    {
+        insert_tag(
+            tag_map,
+            tag!(parsed GroupId::Lens, TagId::IrisFStop, "Iris F-stop", f32, |v| format!("f/{:.1}", v), num as f32 / den as f32, vec![]),
+            options,
+        );
+    }
+    if let Some(aec) = parsed
+        .frame_meta
+        .as_ref()
+        .and_then(|f| f.camera_frame_meta.as_ref())
+        .and_then(|c| c.aec_ae.as_ref())
+        && aec.lv.is_finite()
+    {
+        insert_tag(
+            tag_map,
+            tag!(parsed GroupId::Exposure, TagId::Custom("ExposureValue".into()), "Exposure value", f32, |v| format!("{:.1}", v), aec.lv, vec![]),
+            options,
+        );
+    }
+}
+
 use crate::util::message_tag;
 
 impl Dji {
@@ -116,7 +189,7 @@ impl Dji {
         true
     }
     pub fn possible_extensions() -> Vec<&'static str> {
-        vec!["mp4", "mov", "osv", "csv"]
+        vec!["mp4", "mov", "osv", "lrf", "csv"]
     }
     pub fn frame_readout_time(&self) -> Option<f64> {
         self.frame_readout_time
@@ -143,7 +216,7 @@ impl Dji {
 
     pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, size: u64, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         if self.model.is_some() {
-            return csv::parse(stream, size, options);
+            return csv::parse(stream, size, &cancel_flag, options);
         }
 
         let mut samples = Vec::new();
@@ -159,7 +232,7 @@ impl Dji {
         let mut stated_sensor_fps = None;
         // Only the first sample of the track has the clip metadata
         let mut clip_meta_read = false;
-        let mut sample_rate = 2000.0;
+        let mut stated_imu_rate = None;
         // let mut global_quat_i = 0;
 
         // let mut first_vsync = 0;
@@ -173,8 +246,6 @@ impl Dji {
         let mut pano_readout_ms = None;
         let mut held_imu: Vec<HeldImu> = Vec::new();
         let mut held_quaternions: Vec<HeldQuaternions> = Vec::new();
-
-        let cancel_flag2 = cancel_flag.clone();
 
         macro_rules! handle_parsed {
             ($info:ident, $parsed:expr, $imu:ident => $attitude:expr, $raw:expr) => {
@@ -191,7 +262,7 @@ impl Dji {
                         stated_sensor_fps = Some(v);
                     }
                     if let Some(v) = clip.imu_sampling_rate.as_ref().map(|h| h.imu_sampling_rate as f64) {
-                        sample_rate = v;
+                        stated_imu_rate = Some(v).filter(|v| *v > 0.0);
                     }
 
                     let v = serde_json::to_value(&clip).map_err(|_| Error::new(ErrorKind::Other, "Serialize error"));
@@ -337,10 +408,6 @@ impl Dji {
                 $info.tag_map = Some(tag_map);
 
                 samples.push($info);
-
-                if options.probe_only {
-                    cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
             };
         }
 
@@ -379,16 +446,30 @@ impl Dji {
                                 imu.imu_raw_attitude.as_ref().filter(|r| !r.imu_raw_data.is_empty()).map(|r| (r.timestamp, r.imu_raw_data.iter()
                                     .map(|s| [s.gyro_x, s.gyro_y, s.gyro_z, s.acc_x, s.acc_y, s.acc_z]).collect())));
                             // `handle_parsed!` pushed this frame's sample last
-                            if let Some(camera) = parsed.frame_meta.as_ref().and_then(|f| f.camera_frame_meta.as_ref())
-                                && let Some(tag_map) = samples.last_mut().and_then(|s| s.tag_map.as_mut())
-                            {
-                                insert_wa530_camera_tags(camera, tag_map, &options);
+                            if let Some(tag_map) = samples.last_mut().and_then(|s| s.tag_map.as_mut()) {
+                                if let Some(cm) = parsed
+                                    .stream_meta
+                                    .as_ref()
+                                    .and_then(|s| s.camera_stream_meta.as_ref())
+                                    .and_then(|c| c.color_mode.as_ref())
+                                {
+                                    insert_dji_color_mode(cm.color_mode, tag_map, &options);
+                                }
+                                if let Some(camera) = parsed.frame_meta.as_ref().and_then(|f| f.camera_frame_meta.as_ref()) {
+                                    insert_wa530_camera_tags(camera, tag_map, &options);
+                                }
                             }
                         },
                         Err(e) => { log::warn!("Failed to parse protobuf: {:?}", e); }
                     },
                     Some(Schema::Oq101) => match dvtm_oq101::ProductMeta::decode($data) {
-                        Ok(parsed) => { handle_pano!(parsed); handle_parsed!($info, parsed, imu => imu.imu_attitude_after_fusion.as_ref().and_then(|m| m.current_frame.as_ref()), None); },
+                        Ok(parsed) => {
+                            handle_pano!(parsed);
+                            handle_parsed!($info, parsed, imu => imu.imu_attitude_after_fusion.as_ref().and_then(|m| m.current_frame.as_ref()), None);
+                            if let Some(tag_map) = samples.last_mut().and_then(|s| s.tag_map.as_mut()) {
+                                insert_oq101_tags(&parsed, tag_map, &options);
+                            }
+                        },
                         Err(e) => { log::warn!("Failed to parse protobuf: {:?}", e); }
                     },
                 }
@@ -410,6 +491,7 @@ impl Dji {
                 which_proto = Some(schema);
             }
             handle_sample!(info, data);
+            util::enough_when(options.probe_only && !samples.is_empty())
         }, cancel_flag)?;
 
         // The frames are timed by the camera's frame clock, the rate of their own timestamps, and the video's exact frame
@@ -450,8 +532,9 @@ impl Dji {
             let attitude: Vec<_> = held_imu.iter().filter_map(|h| h.attitude.as_ref().map(|a| (anchor(h, a.0), a.1))).collect();
             let raw: Vec<_> = held_imu.iter().filter_map(|h| h.raw.as_ref().map(|r| (anchor(h, r.0 as u32), r.1.len()))).collect();
             // One packet cannot be fitted; it is spaced by the stated rate.
-            let grid = |packets: Vec<(i64, usize)>| timing::reading_grid(&packets)
-                .unwrap_or_else(|| packets.iter().map(|p| (p.0 as f64, 1e6 / sample_rate)).collect())
+            let period = 1e6 / stated_imu_rate.unwrap_or(2000.0);
+            let grid = |packets: Vec<(i64, usize)>| timing::reading_grid(&packets, stated_imu_rate)
+                .unwrap_or_else(|| packets.iter().map(|p| (p.0 as f64, period)).collect())
                 .into_iter();
             let mut attitude_grid = grid(attitude);
             let mut raw_grid = grid(raw);
@@ -481,11 +564,8 @@ impl Dji {
             }
         }
 
-        let video_dim = ctx.tracks.iter()
-            .filter(|x| x.track_type == mp4parse::TrackType::Video)
-            .filter_map(|x| x.tkhd.as_ref())
-            .map(|tkhd| (tkhd.width >> 16, tkhd.height >> 16))
-            .next();
+        let video_tracks = moving_video_track_dims(&ctx);
+        let video_dim = video_tracks.first().copied();
 
         match (samples.first_mut(), focal_length, distortion_coeffs) {
             (Some(sample), Some(focal_length), Some(coeffs)) if coeffs.len() >= 4 => {
@@ -502,8 +582,14 @@ impl Dji {
         if !rig_pairs.is_empty()
             && let Some(sample) = samples.first_mut()
             && let Some(ref mut tag_map) = sample.tag_map
-            && let Some(camera_rig) =
-                rig::camera_rig(&product_name, &rig_pairs, extri_lens_mode, video_dim, crate::rig::readout(self.frame_readout_time))
+            && let Some(camera_rig) = rig::camera_rig(
+                &product_name,
+                &rig_pairs,
+                extri_lens_mode,
+                &video_tracks,
+                focal_length,
+                crate::rig::readout(self.frame_readout_time),
+            )
         {
             insert_tag(tag_map, tag!(parsed GroupId::Lens, TagId::Rig, "Camera rig", CameraRig, |v: &crate::rig::CameraRig| serde_json::to_string(v).unwrap_or_default(), camera_rig, vec![]), &options);
         }
@@ -553,4 +639,133 @@ impl Dji {
             _   => (width, height)
         }
     }
+}
+
+/// Fast bounded probe for DJI `color_mode` from sample 0 of the `djmd` track.
+///
+/// Walks only top-level MP4 box headers (seeking directly past `mdat` without
+/// reading media payload), parses `moov`, and reads only sample 0 of the
+/// metadata track (~1–4 KiB). Returns `(product_name, color_mode)` when present.
+pub fn probe_color_mode<T: Read + Seek>(stream: &mut T, size: u64) -> Option<(String, i32)> {
+    const MAX_MOOV_BYTES: u64 = 64 << 20;
+    const MAX_SAMPLE0_BYTES: u64 = 1 << 20;
+    const MAX_TOP_LEVEL_BOXES: usize = 512;
+
+    stream.seek(SeekFrom::Start(0)).ok()?;
+    let mut pos = 0u64;
+    let mut moov: Option<Vec<u8>> = None;
+    let mut hdr = [0u8; 8];
+    let mut ext = [0u8; 8];
+    let mut boxes_visited = 0usize;
+    while pos + 8 <= size && boxes_visited < MAX_TOP_LEVEL_BOXES {
+        boxes_visited += 1;
+        stream.seek(SeekFrom::Start(pos)).ok()?;
+        stream.read_exact(&mut hdr).ok()?;
+        let len32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        // Fast-reject non-ISO-BMFF streams on box 0 without walking further.
+        if boxes_visited == 1
+            && !matches!(&fourcc, b"ftyp" | b"wide" | b"free" | b"skip" | b"moov" | b"mdat")
+        {
+            return None;
+        }
+        let (box_len, header_len) = match len32 {
+            0 => (size.checked_sub(pos)?, 8u64),
+            1 => {
+                if pos + 16 > size {
+                    break;
+                }
+                stream.read_exact(&mut ext).ok()?;
+                (u64::from_be_bytes(ext), 16u64)
+            }
+            n => (n, 8u64),
+        };
+        if box_len < header_len {
+            break;
+        }
+        let end = pos.checked_add(box_len)?;
+        if end > size {
+            break;
+        }
+        if &fourcc == b"moov" {
+            if box_len > MAX_MOOV_BYTES {
+                return None;
+            }
+            let mut buf = vec![0u8; box_len as usize];
+            stream.seek(SeekFrom::Start(pos)).ok()?;
+            stream.read_exact(&mut buf).ok()?;
+            moov = Some(buf);
+            break;
+        }
+        pos = end;
+    }
+
+    let moov = moov?;
+    // Fast-path reject: any non-DJI MP4/MOV without a `djmd` handler/box skips
+    // `mp4parse` completely (zero allocations, zero sample reads).
+    if memmem::find(&moov, b"djmd").is_none() {
+        return None;
+    }
+    let ctx = mp4parse::read_mp4(&mut Cursor::new(&moov), mp4parse::ParseStrictness::Permissive).ok()?;
+    let has_meta = ctx.tracks.iter().any(|t| t.track_type == mp4parse::TrackType::Metadata);
+    let want_type = if has_meta { mp4parse::TrackType::Metadata } else { mp4parse::TrackType::Unknown };
+
+    const MAX_CANDIDATE_TRACKS: usize = 4;
+    const MAX_TOTAL_SAMPLE_BYTES: u64 = 1 << 20;
+    let mut total_read = 0u64;
+
+    for track in ctx.tracks.iter().filter(|t| t.track_type == want_type).take(MAX_CANDIDATE_TRACKS) {
+        // O(1) sample-0 offset and length directly from `stco`/`co64` and `stsz`
+        // without allocating a full sample table over the entire clip.
+        let Some(&start) = track.stco.as_ref().and_then(|c| c.offsets.first()) else {
+            continue;
+        };
+        let Some(stsz) = track.stsz.as_ref() else {
+            continue;
+        };
+        let len = if stsz.sample_size > 0 {
+            u64::from(stsz.sample_size)
+        } else {
+            match stsz.sample_sizes.first() {
+                Some(&n) => u64::from(n),
+                None => continue,
+            }
+        };
+        if !(5..=MAX_SAMPLE0_BYTES).contains(&len) {
+            continue;
+        }
+        if total_read.saturating_add(len) > MAX_TOTAL_SAMPLE_BYTES {
+            break;
+        }
+        if start.checked_add(len).is_none_or(|e| e > size) {
+            continue;
+        }
+        total_read += len;
+        let mut data = vec![0u8; len as usize];
+        stream.seek(SeekFrom::Start(start)).ok()?;
+        stream.read_exact(&mut data).ok()?;
+
+        let Some(header) = HeaderProbe::decode(data.as_slice())
+            .ok()
+            .and_then(|h| h.clip_meta?.clip_meta_header)
+        else {
+            continue;
+        };
+        let schema = Schema::detect(&header.product_name, &header.proto_file_name);
+        let color_mode = match schema {
+            Schema::Oq101 => dvtm_oq101::ProductMeta::decode(data.as_slice())
+                .ok()
+                .and_then(|p| p.stream_meta?.color_mode)
+                .map(|c| c.color_mode),
+            Schema::Wa530 => dvtm_eagle4_wa530::ProductMeta::decode(data.as_slice())
+                .ok()
+                .and_then(|p| p.stream_meta?.camera_stream_meta?.color_mode)
+                .map(|c| c.color_mode),
+            Schema::Wm169 => None,
+        };
+        if let Some(cm) = color_mode {
+            return Some((header.product_name, cm));
+        }
+    }
+    None
 }

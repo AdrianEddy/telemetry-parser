@@ -33,8 +33,11 @@ impl Nikon {
         v
     }
 
-    pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], _filepath: P, _options: &crate::InputOptions) -> Option<Self> {
+    pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], filepath: P, options: &crate::InputOptions) -> Option<Self> {
         if memmem::find(buffer, b"Nikon").is_some() && memmem::find(buffer, b"NCTG").is_some() {
+            // Nikon files have no motion data, so a .jsonl or .gcsv with the same name is left to the sidecar lookup in lib.rs
+            let path = filepath.as_ref().to_str().unwrap_or_default();
+            if !options.dont_look_for_sidecar_files && ["jsonl", "gcsv", "JSONL", "GCSV"].iter().any(|x| filesystem::file_with_extension(path, x).is_some()) { return None; }
             return Some(Self {
                 model: None,
                 lens: None,
@@ -53,7 +56,7 @@ impl Nikon {
             if size == 0 || typ == 0 { break; }
             let org_pos = stream.stream_position()?;
 
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
 
             if typ == fourcc("moov") || typ == fourcc("udta") {
                 continue; // go inside these boxes
@@ -94,7 +97,7 @@ impl Nikon {
                     samples.push(info);
                 }
             }
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         }, cancel_flag)?;
 
         if samples.is_empty() && !first_map.is_empty() {

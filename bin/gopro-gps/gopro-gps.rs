@@ -87,7 +87,7 @@ fn main() {
     //     input.camera_model().unwrap_or(&"".into())
     // );
 
-    let samples = input.samples.as_ref().unwrap();
+    let samples = &input.samples;
 
     for info in samples {
         if info.tag_map.is_none() {

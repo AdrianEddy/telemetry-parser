@@ -33,22 +33,24 @@ const GRID_HALF_WINDOW: usize = 25;
 /// So each packet is timed by a straight-line fit of anchor against reading
 /// index over the packets around it. The fit averages the sawtooth out and
 /// follows the wander. A packet that arrives a whole packet early or late
-/// means readings were lost; the grid is split there, so no fit spans the gap.
-pub(super) fn reading_grid(packets: &[(i64, usize)]) -> Option<Vec<(f64, f64)>> {
+/// means readings were lost; a frame that has no packet between it and the
+/// next leaves the same gap. Both split the grid so no fit spans missing
+/// readings, and a packet alone in its run is timed at the period itself: the
+/// stated one, or, for a clip that states none (the Osmo 360 II's single-lens
+/// recordings with RockSteady), the packets' typical (median) one.
+pub(super) fn reading_grid(packets: &[(i64, usize)], stated_rate: Option<f64>) -> Option<Vec<(f64, f64)>> {
     if packets.len() < 2 {
         return None;
     }
-    // The typical period anchors the gap test and times a packet with no
-    // neighbour on its side of a gap.
-    let mut periods: Vec<f64> = packets.windows(2)
-        .filter(|w| w[0].1 > 0 && w[1].0 > w[0].0)
-        .map(|w| (w[1].0 - w[0].0) as f64 / w[0].1 as f64)
-        .collect();
-    if periods.is_empty() {
-        return None;
-    }
-    let mid = periods.len() / 2;
-    let period = *periods.select_nth_unstable_by(mid, f64::total_cmp).1;
+    let measured = || {
+        let mut periods: Vec<f64> = packets.windows(2)
+            .filter(|w| w[0].1 > 0 && w[1].0 > w[0].0)
+            .map(|w| (w[1].0 - w[0].0) as f64 / w[0].1 as f64)
+            .collect();
+        let mid = periods.len() / 2;
+        (!periods.is_empty()).then(|| *periods.select_nth_unstable_by(mid, f64::total_cmp).1)
+    };
+    let period = stated_rate.map(|rate| 1e6 / rate).or_else(measured)?;
 
     let mut grid = Vec::with_capacity(packets.len());
     let mut start = 0;
@@ -56,6 +58,9 @@ pub(super) fn reading_grid(packets: &[(i64, usize)]) -> Option<Vec<(f64, f64)>> 
         let mut end = start + 1;
         while end < packets.len() {
             let (previous, next) = (packets[end - 1], packets[end]);
+            if previous.1 == 0 || next.0 <= previous.0 {
+                break;
+            }
             let expected = previous.1 as f64 * period;
             let tolerance = (previous.1 as f64 / 2.0).max(2.0) * period;
             if ((next.0 - previous.0) as f64 - expected).abs() > tolerance {
@@ -319,4 +324,107 @@ pub(super) fn frame_duration(table: &[(u32, u32)]) -> Option<f64> {
 /// Whole sensor readout from DJI's line period in nanoseconds.
 pub(super) fn line_readout_ms(line_ns: u32, sensor_rows: u32) -> Option<f64> {
     (line_ns > 0 && sensor_rows > 0).then(|| f64::from(line_ns) * f64::from(sensor_rows) / 1_000_000.0)
+}
+
+/// Map a proxy `.LRF` frame's capture timestamp (`FrameMeta.1`, microseconds)
+/// onto the original `.OSV` presentation timeline (milliseconds).
+///
+/// DJI `.LRF` proxies can drift by several seconds from their parent `.OSV`
+/// under VFR frame drops when timed by `stts` alone, whereas both containers
+/// stamp each frame with the same hardware capture clock (`FrameMeta.1`).
+/// `original_frames` must hold `(capture_us, presentation_ms)` pairs sorted by
+/// `capture_us`; returns `None` if `original_frames` is empty.
+#[allow(dead_code)]
+pub(crate) fn map_capture_us_to_original_ms(
+    proxy_capture_us: i64,
+    original_frames: &[(i64, f64)],
+) -> Option<f64> {
+    if original_frames.is_empty() {
+        return None;
+    }
+    let idx = original_frames.partition_point(|&(cap_us, _)| cap_us < proxy_capture_us);
+    if idx == 0 {
+        return Some(original_frames[0].1);
+    }
+    if idx >= original_frames.len() {
+        return Some(original_frames[original_frames.len() - 1].1);
+    }
+    // Exact match (including duplicate capture timestamps): return the first
+    // matching entry deterministically.
+    if original_frames[idx].0 == proxy_capture_us {
+        return Some(original_frames[idx].1);
+    }
+    let (c0, t0) = original_frames[idx - 1];
+    let (c1, t1) = original_frames[idx];
+    if c1 <= c0 {
+        return Some(t0);
+    }
+    let frac = (proxy_capture_us - c0) as f64 / (c1 - c0) as f64;
+    Some(t0 + frac * (t1 - t0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_capture_us_to_original_ms, reading_grid};
+
+    #[test]
+    fn sparse_packets_keep_their_own_reading_period() {
+        let packets = [(0, 20), (40_000, 20), (80_000, 20)];
+        let grid = reading_grid(&packets, Some(1000.0)).unwrap();
+        assert_eq!(grid, vec![(0.0, 1000.0), (40_000.0, 1000.0), (80_000.0, 1000.0)]);
+    }
+
+    #[test]
+    fn consecutive_packets_keep_the_fitted_reading_period() {
+        let packets = [(0, 20), (19_900, 20), (39_800, 20)];
+        let grid = reading_grid(&packets, Some(1000.0)).unwrap();
+        assert_eq!(grid.len(), 3);
+        assert!((grid[0].1 - 995.0).abs() < 0.01);
+        assert!((grid[1].1 - 995.0).abs() < 0.01);
+        assert!((grid[2].1 - 995.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn packets_without_a_stated_rate_are_timed_by_their_own() {
+        let packets = [(0, 20), (19_900, 20), (39_800, 20)];
+        let grid = reading_grid(&packets, None).unwrap();
+        assert!(grid.iter().all(|g| (g.1 - 995.0).abs() < 0.01), "{grid:?}");
+    }
+
+    #[test]
+    fn packet_gap_splits_the_grid() {
+        let packets = [(0, 20), (19_900, 20), (60_000, 20), (79_900, 20)];
+        let grid = reading_grid(&packets, Some(1000.0)).unwrap();
+        assert_eq!(grid.len(), 4);
+        assert!((grid[1].1 - 995.0).abs() < 0.01);
+        assert!((grid[2].1 - 995.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn capture_clock_mapping_eliminates_lrf_vfr_drift() {
+        // Simulate an original `.OSV` with a 3.1 s dropped-frame VFR gap where
+        // the `.LRF` proxy's own `stts` kept advancing at nominal 30 fps while
+        // both files recorded the same hardware capture timestamps (`FrameMeta.1`).
+        let original: Vec<(i64, f64)> = vec![
+            (1_000_000, 0.0),
+            (1_033_333, 33.333),
+            (4_166_666, 3_166.666),
+            (4_200_000, 3_200.0),
+        ];
+        // Proxy frame after the VFR gap: capture clock matches 4_166_666 us even
+        // if proxy `stts` claims 66.666 ms — capture-clock lookup recovers 3_166.666 ms.
+        let mapped = map_capture_us_to_original_ms(4_166_666, &original).unwrap();
+        assert!((mapped - 3_166.666).abs() < 1e-6, "got {mapped}");
+        // Mid-point interpolation between two capture timestamps.
+        let mid = map_capture_us_to_original_ms(4_183_333, &original).unwrap();
+        assert!((mid - 3_183.333).abs() < 1e-2, "got {mid}");
+        // Out-of-range timestamps clamp cleanly to the endpoints.
+        assert_eq!(map_capture_us_to_original_ms(500_000, &original), Some(0.0));
+        assert_eq!(map_capture_us_to_original_ms(9_000_000, &original), Some(3_200.0));
+        // Duplicate capture timestamps deterministically return the first entry.
+        let dups = vec![(100, 10.0), (200, 20.0), (200, 25.0), (300, 30.0)];
+        assert_eq!(map_capture_us_to_original_ms(200, &dups), Some(20.0));
+        assert_eq!(map_capture_us_to_original_ms(250, &dups), Some(27.5));
+        assert!(map_capture_us_to_original_ms(0, &[]).is_none());
+    }
 }

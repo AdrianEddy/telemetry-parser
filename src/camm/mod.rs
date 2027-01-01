@@ -71,14 +71,11 @@ impl Camm {
                             let y = -d.read_f32::<LittleEndian>().ok()? as f64;
                             let z = -d.read_f32::<LittleEndian>().ok()? as f64;
 
-                            // Separate axis and angle
+                            // The vector's direction is the axis and its length is the angle
                             let angle_rad = (x*x + y*y + z*z).sqrt();
-                            let x = x / angle_rad;
-                            let y = y / angle_rad;
-                            let z = z / angle_rad;
 
-                            // Convert to quaternion
-                            let s = (angle_rad / 2.0).sin();
+                            // Convert to quaternion. No rotation has no axis, and is the identity quaternion
+                            let s = if angle_rad > 0.0 { (angle_rad / 2.0).sin() / angle_rad } else { 0.0 };
                             let quat = Quaternion {
                                 x: x * s,
                                 y: y * s,
@@ -164,6 +161,7 @@ impl Camm {
                     }
                 });
             }
+            ControlFlow::Continue(())
         }, cancel_flag)?;
 
         let mut map = GroupedTagMap::new();
@@ -187,5 +185,65 @@ impl Camm {
         samples.insert(0, SampleInfo { tag_map: Some(map), ..Default::default() });
 
         Ok(samples)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(typ: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        [&(body.len() as u32 + 8).to_be_bytes()[..], typ, &body].concat()
+    }
+
+    /// The tags of an MP4 whose only track is a CAMM one, of a single sample
+    fn parse_camm_sample(typ: u16, payload: &[u8]) -> GroupedTagMap {
+        let sample = [&[0, 0][..], &typ.to_le_bytes(), payload].concat();
+        let ftyp = atom(b"ftyp", &[b"isom", &[0; 4], b"isom"]);
+        let be = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+
+        let stbl = atom(b"stbl", &[
+            &atom(b"stsd", &[&be(&[0, 1]), &atom(b"camm", &[&be(&[0, 1])])]),
+            &atom(b"stts", &[&be(&[0, 1, 1, 1000])]),
+            &atom(b"stsc", &[&be(&[0, 1, 1, 1, 1])]),
+            &atom(b"stsz", &[&be(&[0, sample.len() as u32, 1])]),
+            &atom(b"stco", &[&be(&[0, 1, ftyp.len() as u32 + 8])]),
+        ]);
+        let mdia = atom(b"mdia", &[
+            &atom(b"mdhd", &[&be(&[0, 0, 0, 1000, 1000, 0])]),
+            &atom(b"hdlr", &[&be(&[0, 0]), b"meta", &[0; 13]]),
+            &atom(b"minf", &[&stbl]),
+        ]);
+        let mvhd = atom(b"mvhd", &[&be(&[0, 0, 0, 1000, 1000]), &[0; 80]]);
+        let tkhd = atom(b"tkhd", &[&be(&[7, 0, 0, 1, 0, 1000]), &[0; 60]]);
+        let moov = atom(b"moov", &[&mvhd, &atom(b"trak", &[&tkhd, &mdia])]);
+        let file = [ftyp, atom(b"mdat", &[&sample]), moov].concat();
+
+        let mut camm = Camm::detect(&file, "", &Default::default()).unwrap();
+        let samples = camm.parse(&mut Cursor::new(&file), file.len() as u64, |_| (), Default::default(), Default::default()).unwrap();
+        samples.into_iter().next().unwrap().tag_map.unwrap()
+    }
+
+    fn quaternion_of(angle_axis: [f32; 3]) -> [f64; 4] {
+        let payload = angle_axis.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let map = parse_camm_sample(0, &payload);
+        let quats: &Vec<TimeQuaternion<f64>> = map.get(&GroupId::Quaternion).unwrap().get_t(TagId::Data).unwrap();
+        assert_eq!(quats.len(), 1);
+        let q = &quats[0].v;
+        [q.w, q.x, q.y, q.z]
+    }
+
+    #[test]
+    fn no_rotation_is_the_identity_quaternion() {
+        assert_eq!(quaternion_of([0.0, 0.0, 0.0]), [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_rotation_is_split_into_its_axis_and_half_its_angle() {
+        let q = quaternion_of([std::f32::consts::FRAC_PI_2, 0.0, 0.0]);
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        assert!((q[0] - half).abs() < 1e-6 && (q[1] - half).abs() < 1e-6, "{q:?}");
+        assert_eq!(q[2..], [0.0, 0.0]);
     }
 }

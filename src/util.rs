@@ -2,7 +2,8 @@
 // Copyright © 2021 Adrian <adrian.eddy at gmail>
 
 use std::{ io::*, collections::BTreeMap };
-use std::sync::{ Arc, atomic::AtomicBool };
+use std::ops::{ ControlFlow, Range };
+use std::sync::{ Arc, atomic::{ AtomicBool, Ordering::Relaxed } };
 use byteorder::{ ReadBytesExt, BigEndian };
 use mp4parse::{ MediaContext, TrackType };
 use memchr::memmem;
@@ -137,6 +138,46 @@ impl<R: Read + Seek> Seek for PatchingLimitingStream<R> {
     }
 }
 
+/// The most top-level boxes `index_tail` steps through: a file it's for has its media data and index among its first few
+/// (the Osmo 360's are `ftyp`, two `free`, `mdat`, `moov`), and a fragmented one has thousands, one seek each
+const INDEX_TAIL_MAX_BOXES: usize = 16;
+
+/// The most bytes `index_tail` reports, the end the largest files are read of (`parse_mp4`): more isn't an index and the
+/// boxes after it, but media data after them
+const INDEX_TAIL_MAX_SIZE: u64 = 500 * 1024 * 1024;
+
+/// How many bytes at the end of the file its index (`moov`) and the boxes after it take, when the index comes after the
+/// media data (`mdat`), found from the top-level boxes' headers (ISO/IEC 14496-12 §4.2): none for an index before it (at
+/// the start, which is read), or one not among the first `INDEX_TAIL_MAX_BOXES` boxes, or more than `INDEX_TAIL_MAX_SIZE`
+fn index_tail<T: Read + Seek>(stream: &mut T, size: u64) -> Result<Option<u64>> {
+    let mut pos = 0;
+    let mut after_media = false;
+    for _ in 0..INDEX_TAIL_MAX_BOXES {
+        if size.saturating_sub(pos) < 8 { break; }
+        stream.seek(SeekFrom::Start(pos))?;
+        let mut len = stream.read_u32::<BigEndian>()? as u64;
+        let mut name = [0u8; 4];
+        stream.read_exact(&mut name)?;
+        let mut header_size = 8;
+        if len == 1 { // Large box
+            len = stream.read_u64::<BigEndian>()?;
+            header_size = 16;
+        } else if len == 0 { // Up to the end of the file
+            len = size - pos;
+        }
+        match &name {
+            b"moov" => return Ok(Some(size - pos).filter(|tail| after_media && *tail <= INDEX_TAIL_MAX_SIZE)),
+            b"mdat" => after_media = true,
+            _ => {}
+        }
+        match box_end(pos, len, header_size).filter(|end| *end <= size) {
+            Some(end) => pos = end,
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
 pub fn parse_mp4<T: Read + Seek>(stream: &mut T, size: u64) -> mp4parse::Result<mp4parse::MediaContext> {
     if size > 10*1024*1024 {
         // With large files we can save a lot of time by only parsing actual MP4 box structure, skipping track data itself.
@@ -165,6 +206,12 @@ pub fn parse_mp4<T: Read + Seek>(stream: &mut T, size: u64) -> mp4parse::Result<
             }
             stream.seek(SeekFrom::Start(0))?;
         }
+        // An index after the media data with boxes after it, more than the end that's read: DJI's Osmo 360 writes one of
+        // its own (`camd`, 50 MB on a long clip) after it. Missing the index, the parse would read the whole file
+        if let Ok(Some(tail)) = index_tail(stream, size) {
+            read_mb = read_mb.max(tail.div_ceil(1024 * 1024) as usize);
+        }
+        stream.seek(SeekFrom::Start(0))?;
 
         let mut all = read_beginning_and_end(stream, size, read_mb*1024*1024)?;
         if let Some(pos) = memchr::memmem::find(&all, b"mdat").filter(|pos| *pos >= 4) { // after its size
@@ -206,7 +253,11 @@ pub fn parse_mp4<T: Read + Seek>(stream: &mut T, size: u64) -> mp4parse::Result<
     }
     // The whole file, from its start rather than wherever the caller's reads left the stream
     stream.seek(SeekFrom::Start(0))?;
-    mp4parse::read_mp4(stream, mp4parse::ParseStrictness::Permissive)
+    mp4parse::read_mp4(stream, mp4parse::ParseStrictness::Permissive).or_else(|e| {
+        // Obfuscated ZRAW chunk offsets fail here. Z CAM can write a 17 MB `moov` ahead of `mdat`, more than the beginning read above
+        let moov = crate::zcam::read_zraw_moov(stream, size).ok_or(e)?;
+        mp4parse::read_mp4(&mut std::io::Cursor::new(&moov), mp4parse::ParseStrictness::Permissive)
+    })
 }
 
 /// The most bytes of a sample read at once: a sample a larger read is asked of isn't read (and is reported), so a size a
@@ -273,27 +324,180 @@ impl<T: Read + Seek> TrackSample<'_, T> {
     }
 }
 
-/// Calls `callback` with each sample longer than 4 bytes of the tracks of type `typ` (the first of them when `single`):
-/// the sample whole, or its first `max_sample_size` bytes when the caller reads no more of one (`read_track_samples`)
+/// An error of kind `Interrupted` once the caller of the parse asked it to stop. The flag is the caller's alone, a parser
+/// only reads it: one that has read enough (a probe) breaks its own walk (`enough_when`)
+pub(crate) fn check_cancelled(cancel_flag: &AtomicBool) -> Result<()> {
+    if cancel_flag.load(Relaxed) { Err(Error::new(ErrorKind::Interrupted, "the parse was cancelled")) } else { Ok(()) }
+}
+
+/// The stream of a parse, which keeps the error a read of it failed with: a parser takes one for the end of what it
+/// reads, or goes without an optional part of the file
+pub(crate) struct Source<'a, T> {
+    stream: &'a mut T,
+    pub error: Option<Error>,
+}
+impl<'a, T> Source<'a, T> {
+    pub fn new(stream: &'a mut T) -> Self {
+        Self { stream, error: None }
+    }
+}
+impl<T: Read> Read for Source<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.stream.read(buf).map_err(|e| {
+            // An interrupted read is read again
+            if e.kind() == ErrorKind::Interrupted { return e; }
+            let error = Error::new(e.kind(), e.to_string());
+            self.error.get_or_insert(e);
+            error
+        })
+    }
+}
+// A seek past the file's start is its parser's mistake, not the stream's: no seek is kept
+impl<T: Seek> Seek for Source<'_, T> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> { self.stream.seek(pos) }
+    fn stream_position(&mut self) -> Result<u64> { self.stream.stream_position() }
+    fn seek_relative(&mut self, offset: i64) -> Result<()> { self.stream.seek_relative(offset) }
+}
+
+/// How a callback of `get_track_samples` goes on: it breaks the walk of the samples once it has read `enough`
+pub(crate) fn enough_when(enough: bool) -> ControlFlow<()> {
+    if enough { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+}
+
+/// The rows of a text log that can be read. One that can't is left out, not the log with it: a log ends in a cut row
+/// when the power goes. Its parser says so of a row whose values it can't read (`leave_out`), and at the end whether it
+/// has any readings (`finish`)
+pub(crate) struct Rows<'a, R> {
+    records: csv::StringRecordsIntoIter<R>,
+    cancel_flag: &'a AtomicBool,
+    pub left_out: usize,
+}
+
+impl<'a, R: Read> Rows<'a, R> {
+    pub fn new(csv: csv::Reader<R>, cancel_flag: &'a AtomicBool) -> Self {
+        Self { records: csv.into_records(), cancel_flag, left_out: 0 }
+    }
+    /// The row last given can't be read
+    pub fn leave_out(&mut self) {
+        self.left_out += 1;
+    }
+    /// Reports the rows left out (`report_rows_left_out`)
+    pub fn finish(self, has_readings: bool) -> Result<()> {
+        report_rows_left_out(self.left_out, has_readings)
+    }
+}
+
+/// Reports the `left_out` rows of a log. An error when it has no readings without them
+pub(crate) fn report_rows_left_out(left_out: usize, has_readings: bool) -> Result<()> {
+    match left_out {
+        0 => { }
+        n if has_readings => log::warn!("{n} rows of the log can't be read and are left out"),
+        n => return Err(Error::new(ErrorKind::InvalidData, format!("none of the log's readings can be read ({n} rows)"))),
+    }
+    Ok(())
+}
+
+/// The one sample of a log whose readings are from the time `first` to the time `last`, in seconds
+pub(crate) fn log_sample(first: f64, last: f64, map: GroupedTagMap) -> SampleInfo {
+    SampleInfo { timestamp_ms: first * 1000.0, duration_ms: (last - first) * 1000.0, tag_map: Some(map), ..Default::default() }
+}
+
+/// The number a log's header states under `name`, `default` without one. An error for one that is no number: the readings
+/// it scales can't be read
+pub(crate) fn header_number(header: &mut BTreeMap<String, String>, name: &str, default: f64) -> Result<f64> {
+    let Some(value) = header.remove(name) else { return Ok(default) };
+    value.parse().map_err(|_| Error::new(ErrorKind::InvalidData, format!("the log's {name} isn't a number: {value:?}")))
+}
+
+/// An error is the stream's, or `Interrupted` (`check_cancelled`)
+impl<R: Read> Iterator for Rows<'_, R> {
+    type Item = Result<csv::StringRecord>;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Err(e) = check_cancelled(self.cancel_flag) { return Some(Err(e)); }
+            match self.records.next()? {
+                Ok(row) => return Some(Ok(row)),
+                Err(e) if e.is_io_error() => return Some(Err(e.into())),
+                Err(_) => self.left_out += 1,
+            }
+        }
+    }
+}
+
+/// A sample of this many bytes or fewer has nothing in it: the parsers aren't given it (`read_track_samples`)
+const LONGEST_EMPTY_SAMPLE: u64 = 4;
+
+/// The type of the tracks a file's telemetry is read from: metadata, or in a file without such a track the ones of a type
+/// mp4parse doesn't know
+fn telemetry_track_type(ctx: &MediaContext) -> TrackType {
+    if ctx.tracks.iter().any(|x| x.track_type == TrackType::Metadata) { TrackType::Metadata } else { TrackType::Unknown }
+}
+
+/// The byte ranges of an MP4's telemetry samples that are in the file, in the track's order, for a host that fetches them
+/// ahead: from a cloud drive each of the thousands of reads of a few KB is a round trip.
+///
+/// They are those of the first telemetry track with samples, which is what DJI's, GoPro's, Sony's, Canon's, Freefly's,
+/// Xtra's, Z CAM's and Gyroflow's parsers read, and most of the time of their parse. The others read on demand, and so
+/// is the whole parse of a file with no ranges here, one that isn't an MP4 or whose index can't be read:
+/// - CAMM's, Blackmagic's and FiLMiC's read all of the telemetry tracks, Blackmagic's the start of each frame too
+/// - Nikon's reads the header of each frame of the video
+/// - Insta360's reads its trailer, Vuze's and KanDao's the boxes beside the index, and no track
+pub fn telemetry_ranges<T: Read + Seek>(stream: &mut T, size: u64) -> Vec<Range<u64>> {
+    // mp4parse takes the first bytes of any file for a box to step over, which on a cloud drive is a download
+    if !starts_with_mp4_box(stream) { return Vec::new(); }
+    let Ok(ctx) = parse_mp4(stream, size) else { return Vec::new() };
+    let typ = telemetry_track_type(&ctx);
+    ctx.tracks.iter()
+        .filter(|x| x.track_type == typ && x.timescale.is_some())
+        .find_map(|x| mp4parse::unstable::create_sample_table(x, 0.into()))
+        .into_iter().flatten()
+        .map(|s| s.start_offset.0..s.end_offset.0)
+        .filter(|range| range.end <= size && range.end.saturating_sub(range.start) > LONGEST_EMPTY_SAMPLE)
+        .collect()
+}
+
+/// Whether the file starts with a top-level box of an MP4 or a QuickTime file
+fn starts_with_mp4_box<T: Read + Seek>(stream: &mut T) -> bool {
+    let mut head = [0u8; 8];
+    stream.seek(SeekFrom::Start(0)).is_ok() && stream.read_exact(&mut head).is_ok()
+        && matches!(&head[4..], b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"uuid")
+}
+
+/// A camera's name from the maker and the model its file states, with the maker named once: many models start with it
+/// already ("GoPro" and "GoPro Max"), as a whole word and in any case, and are the name as they are. So is a model of a
+/// maker of its own that writes another's files: Antigravity's are Insta360's, whose brand `camera_type` says
+pub fn camera_name(brand: &str, model: &str) -> String {
+    let (brand, model) = (brand.trim(), model.trim());
+    let brand = if model.starts_with("Antigravity ") { "" } else { brand };
+    if model.is_empty() { return brand.to_owned(); }
+    let named = model.get(..brand.len()).is_some_and(|start| start.eq_ignore_ascii_case(brand))
+        && !model[brand.len()..].starts_with(char::is_alphanumeric);
+    if brand.is_empty() || named { model.to_owned() } else { format!("{brand} {model}") }
+}
+
+/// Calls `callback` with each sample longer than 4 bytes of the tracks of type `typ` (the first of them when `single`),
+/// until it breaks: the sample whole, or its first `max_sample_size` bytes when the caller reads no more of one
+/// (`read_track_samples`)
 pub fn get_track_samples<F, T: Read + Seek>(stream: &mut T, size: u64, typ: mp4parse::TrackType, single: bool, max_sample_size: Option<usize>, mut callback: F, cancel_flag: Arc<AtomicBool>) -> Result<MediaContext>
-    where F: FnMut(SampleInfo, &[u8], u64, Option<&VideoMetadata>)
+    where F: FnMut(SampleInfo, &[u8], u64, Option<&VideoMetadata>) -> ControlFlow<()>
 {
     read_track_samples(stream, size, typ, single, |info, sample, video_md| {
         let len = max_sample_size.map_or(sample.size(), |max| sample.size().min(max as u64));
         let position = sample.position();
-        if len > 4 && let Some(data) = sample.read(0, len)? {
-            callback(info, data, position, video_md);
+        if len > LONGEST_EMPTY_SAMPLE && let Some(data) = sample.read(0, len)? {
+            return Ok(callback(info, data, position, video_md));
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }, cancel_flag)
 }
 
 /// Calls `callback` with each sample longer than 4 bytes of the tracks of type `typ` (the first of them when `single`),
-/// whose parser reads the parts of it it needs (`TrackSample::read`). A sample a read leaves out (its bytes aren't in the
-/// file: a recording cut short, or a damaged sample table; or more than `MAX_SAMPLE_SIZE` of them at once) is one its
-/// parser uses nothing of: a track's samples left out are reported (a warning), and its other samples are read
+/// until it breaks, or `cancel_flag` is set, which is an error (`check_cancelled`). The parser reads the parts of a
+/// sample it needs (`TrackSample::read`). A sample a read leaves out (its bytes aren't in the file: a recording cut
+/// short, or a damaged sample table; or more than `MAX_SAMPLE_SIZE` of them at once) is one its parser uses nothing of:
+/// a track's samples left out are reported (a warning), and its other samples are read
 pub fn read_track_samples<F, T: Read + Seek>(stream: &mut T, size: u64, mut typ: mp4parse::TrackType, single: bool, mut callback: F, cancel_flag: Arc<AtomicBool>) -> Result<MediaContext>
-    where F: FnMut(SampleInfo, &mut TrackSample<T>, Option<&VideoMetadata>) -> Result<()>
+    where F: FnMut(SampleInfo, &mut TrackSample<T>, Option<&VideoMetadata>) -> Result<ControlFlow<()>>
 {
 
     // When `parse_mp4`'s quick parse fails (of the file's two ends, or of its boxes up to the first bad one), the whole
@@ -311,9 +515,8 @@ pub fn read_track_samples<F, T: Read + Seek>(stream: &mut T, size: u64, mut typ:
     let mut video_md = None;
     let mut video_rotation = None;
 
-    if typ == mp4parse::TrackType::Metadata && !ctx.tracks.iter().any(|x| x.track_type == mp4parse::TrackType::Metadata) && ctx.tracks.iter().any(|x| x.track_type == mp4parse::TrackType::Unknown) {
-        // If we want a metadata track, but there's none, try to get unknown track instead
-        typ = mp4parse::TrackType::Unknown;
+    if typ == mp4parse::TrackType::Metadata {
+        typ = telemetry_track_type(&ctx);
     }
 
     for (track_index, x) in ctx.tracks.iter().enumerate() {
@@ -336,16 +539,18 @@ pub fn read_track_samples<F, T: Read + Seek>(stream: &mut T, size: u64, mut typ:
                     // included: the parsers number the frames by it, so a frame whose sample is empty is a gap in the
                     // numbers rather than moving every frame after it. So is one left out
                     for (sample_index, s) in samples.iter().enumerate() {
-                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                        check_cancelled(&cancel_flag)?;
 
                         let (start, whole) = (s.start_offset.0, s.end_offset.0 - s.start_offset.0);
                         let start_comp_ms = mp4parse::unstable::track_time_to_us(mp4parse::TrackScaledTime::<i64>(s.start_composition.0, x.id), mp4parse::TrackTimeScale::<i64>(timescale.0 as i64, timescale.1)).ok_or(mp4parse::Error::InvalidData(mp4parse::Status::MvhdBadTimescale))?.0 as f64 / 1000.0;
                         let end_comp_ms   = mp4parse::unstable::track_time_to_us(mp4parse::TrackScaledTime::<i64>(s.end_composition.0,   x.id), mp4parse::TrackTimeScale::<i64>(timescale.0 as i64, timescale.1)).ok_or(mp4parse::Error::InvalidData(mp4parse::Status::MvhdBadTimescale))?.0 as f64 / 1000.0;
                         let sample_timestamp_ms = start_comp_ms;
                         let sample_duration_ms = end_comp_ms - start_comp_ms;
-                        if whole > 4 {
+                        if whole > LONGEST_EMPTY_SAMPLE {
                             let mut sample = TrackSample { stream: &mut *stream, buffer: &mut sample_data, start, size: whole, file_end, left_out: None };
-                            callback(SampleInfo { sample_index: sample_index as u64, track_index, timestamp_ms: sample_timestamp_ms, duration_ms: sample_duration_ms, tag_map: None, video_rotation }, &mut sample, video_md.as_ref())?;
+                            if callback(SampleInfo { sample_index: sample_index as u64, track_index, timestamp_ms: sample_timestamp_ms, duration_ms: sample_duration_ms, tag_map: None, video_rotation }, &mut sample, video_md.as_ref())?.is_break() {
+                                return Ok(ctx);
+                            }
                             match sample.left_out {
                                 Some(LeftOut::Missing) => {
                                     missing += 1;
@@ -361,13 +566,12 @@ pub fn read_track_samples<F, T: Read + Seek>(stream: &mut T, size: u64, mut typ:
                             //timestamp_ms += duration_ms;
                         }
                     }
-                    // The track by its ID (its `tkhd`'s). A walk cancelled before its end reports nothing
+                    // The track by its ID (its `tkhd`'s)
                     let track = || format!("{:?} track {}", x.track_type, x.track_id.map_or_else(|| "without an ID".into(), |id| id.to_string()));
-                    let walked = !cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
-                    if let Some((first, at)) = first_missing.filter(|_| walked) {
+                    if let Some((first, at)) = first_missing {
                         log::warn!("{}: {missing} of its {} samples aren't in the file, which ends at byte {file_end} (the first of them is sample {first}, at byte {at}): the file was cut short or is damaged, and the samples in it are read", track(), samples.len());
                     }
-                    if let Some((bytes, index)) = largest.filter(|_| walked) {
+                    if let Some((bytes, index)) = largest {
                         log::warn!("{}: {too_large} of its samples are larger than {MAX_SAMPLE_SIZE} bytes, the most of a sample read at once, and aren't read (sample {index}: {bytes} bytes)", track());
                     }
                     if single {
@@ -397,12 +601,12 @@ pub(crate) fn empty_edit_ticks(ctx: &MediaContext, track: &mp4parse::Track) -> i
 }
 
 pub fn get_metadata_track_samples<F, T: Read + Seek>(stream: &mut T, size: u64, single: bool, callback: F, cancel_flag: Arc<AtomicBool>) -> Result<MediaContext>
-    where F: FnMut(SampleInfo, &[u8], u64, Option<&VideoMetadata>)
+    where F: FnMut(SampleInfo, &[u8], u64, Option<&VideoMetadata>) -> ControlFlow<()>
 {
     get_track_samples(stream, size, mp4parse::TrackType::Metadata, single, None, callback, cancel_flag)
 }
 pub fn get_other_track_samples<F, T: Read + Seek>(stream: &mut T, size: u64, single: bool, callback: F, cancel_flag: Arc<AtomicBool>) -> Result<MediaContext>
-    where F: FnMut(SampleInfo, &[u8], u64, Option<&VideoMetadata>)
+    where F: FnMut(SampleInfo, &[u8], u64, Option<&VideoMetadata>) -> ControlFlow<()>
 {
     get_track_samples(stream, size, mp4parse::TrackType::Unknown, single, None, callback, cancel_flag)
 }
@@ -414,20 +618,18 @@ pub(crate) fn in_memory(size: u64) -> Result<usize> {
 }
 
 pub fn read_beginning_and_end<T: Read + Seek>(stream: &mut T, stream_size: u64, read_size: usize) -> Result<Vec<u8>> {
-    let mut all = vec![0u8; read_size*2];
+    let read_size = read_size as u64;
+    let mut all = Vec::with_capacity(stream_size.min(read_size * 2) as usize);
 
     stream.seek(SeekFrom::Start(0))?;
 
-    if stream_size > read_size as u64 * 2 {
-        let read1 = stream.read(&mut all[..read_size])?;
-
+    // A stream may give less than it's asked for: one read alone could end within the file's header
+    if stream_size > read_size * 2 {
+        stream.by_ref().take(read_size).read_to_end(&mut all)?;
         stream.seek(SeekFrom::End(-(read_size as i64)))?;
-        let read2 = stream.read(&mut all[read1..])?;
-
-        all.resize(read1+read2, 0);
+        stream.by_ref().take(read_size).read_to_end(&mut all)?;
     } else {
-        let read = stream.read(&mut all)?;
-        all.resize(read, 0);
+        stream.by_ref().take(read_size * 2).read_to_end(&mut all)?;
     }
 
     stream.seek(SeekFrom::Start(0))?;
@@ -445,7 +647,7 @@ pub struct IMUData {
 
 
 pub fn camera_rig(input: &crate::Input) -> Option<crate::rig::CameraRig> {
-    input.samples.as_ref()?.iter()
+    input.samples.iter()
         .filter_map(|sample| sample.tag_map.as_ref()?.get(&GroupId::Lens))
         .find_map(|map| (map.get_t(TagId::Rig) as Option<&crate::rig::CameraRig>).cloned())
 }
@@ -490,101 +692,99 @@ pub fn normalized_imu(input: &crate::Input, orientation: Option<String>) -> Resu
     let mut evenly_spaced_duration_ms = 0.0;
     let is_gopro = input.camera_type() == "GoPro";
 
-    if let Some(ref samples) = input.samples {
-        for info in samples {
-            if info.tag_map.is_none() { continue; }
+    for info in &input.samples {
+        if info.tag_map.is_none() { continue; }
 
-            let grouped_tag_map = info.tag_map.as_ref().unwrap();
-            let mut sample_evenly_spaced = false;
+        let grouped_tag_map = info.tag_map.as_ref().unwrap();
+        let mut sample_evenly_spaced = false;
 
-            for (group, map) in grouped_tag_map {
-                if group == &GroupId::Gyroscope || group == &GroupId::Accelerometer || group == &GroupId::Magnetometer {
-                    let raw2unit = crate::try_block!(f64, {
-                        match &map.get(&TagId::Scale)?.value {
-                            TagValue::i16(v) => *v.get() as f64,
-                            TagValue::f32(v) => *v.get() as f64,
-                            TagValue::f64(v) => *v.get(),
-                            _ => 1.0
-                        }
-                    }).unwrap_or(1.0);
-
-                    let unit2deg = crate::try_block!(f64, {
-                        match (map.get_t(TagId::Unit) as Option<&String>)?.as_str() {
-                            "rad/s" => 180.0 / std::f64::consts::PI, // rad to deg
-                            "g" => 9.80665, // g to m/s²
-                            _ => 1.0
-                        }
-                    }).unwrap_or(1.0);
-
-                    let mut io = match map.get_t(TagId::Orientation) as Option<&String> {
-                        Some(v) if v.len() == 3 => v.clone(),
-                        _ => "XYZ".into()
-                    };
-                    io = input.normalize_imu_orientation(io);
-                    if let Some(imuo) = &orientation {
-                        io = imuo.clone();
+        for (group, map) in grouped_tag_map {
+            if group == &GroupId::Gyroscope || group == &GroupId::Accelerometer || group == &GroupId::Magnetometer {
+                let raw2unit = crate::try_block!(f64, {
+                    match &map.get(&TagId::Scale)?.value {
+                        TagValue::i16(v) => *v.get() as f64,
+                        TagValue::f32(v) => *v.get() as f64,
+                        TagValue::f64(v) => *v.get(),
+                        _ => 1.0
                     }
-                    let io = io.as_bytes();
+                }).unwrap_or(1.0);
 
-                    if let Some(taginfo) = map.get(&TagId::Data) {
-                        match &taginfo.value {
-                            // Sony and GoPro
-                            TagValue::Vec_Vector3_i16(arr) => {
-                                let arr = arr.get();
-                                let reading_duration = info.duration_ms / arr.len() as f64;
-                                fix_timestamps = true;
-                                sample_evenly_spaced |= !arr.is_empty();
+                let unit2deg = crate::try_block!(f64, {
+                    match (map.get_t(TagId::Unit) as Option<&String>)?.as_str() {
+                        "rad/s" => 180.0 / std::f64::consts::PI, // rad to deg
+                        "g" => 9.80665, // g to m/s²
+                        _ => 1.0
+                    }
+                }).unwrap_or(1.0);
 
-                                for (j, v) in arr.iter().enumerate() {
-                                    if final_data.len() <= data_index + j {
-                                        final_data.resize_with(data_index + j + 1, Default::default);
-                                        final_data[data_index + j].timestamp_ms = timestamp;
-                                        timestamp += reading_duration;
-                                    }
-                                    let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
-                                         if group == &GroupId::Gyroscope     { final_data[data_index + j].gyro = Some([ itm.x, itm.y, itm.z ]); }
-                                    else if group == &GroupId::Accelerometer { final_data[data_index + j].accl = Some([ itm.x, itm.y, itm.z ]); }
-                                    else if group == &GroupId::Magnetometer  { final_data[data_index + j].magn = Some([ itm.x, itm.y, itm.z ]); }
+                let mut io = match map.get_t(TagId::Orientation) as Option<&String> {
+                    Some(v) if v.len() == 3 => v.clone(),
+                    _ => "XYZ".into()
+                };
+                io = input.normalize_imu_orientation(io);
+                if let Some(imuo) = &orientation {
+                    io = imuo.clone();
+                }
+                let io = io.as_bytes();
+
+                if let Some(taginfo) = map.get(&TagId::Data) {
+                    match &taginfo.value {
+                        // Sony and GoPro
+                        TagValue::Vec_Vector3_i16(arr) => {
+                            let arr = arr.get();
+                            let reading_duration = info.duration_ms / arr.len() as f64;
+                            fix_timestamps = true;
+                            sample_evenly_spaced |= !arr.is_empty();
+
+                            for (j, v) in arr.iter().enumerate() {
+                                if final_data.len() <= data_index + j {
+                                    final_data.resize_with(data_index + j + 1, Default::default);
+                                    final_data[data_index + j].timestamp_ms = timestamp;
+                                    timestamp += reading_duration;
                                 }
-                            },
-                            // Insta360
-                            TagValue::Vec_TimeVector3_f64(arr) => {
-                                for (j, v) in arr.get().iter().enumerate() {
-                                    if final_data.len() <= data_index + j {
-                                        final_data.resize_with(data_index + j + 1, Default::default);
-                                        final_data[data_index + j].timestamp_ms = v.t * 1000.0;
-                                        if !accurate_ts {
-                                            if first_timestamp.is_none() {
-                                                first_timestamp = Some(final_data[data_index + j].timestamp_ms);
-                                            }
-                                            final_data[data_index + j].timestamp_ms -= first_timestamp.unwrap();
+                                let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
+                                     if group == &GroupId::Gyroscope     { final_data[data_index + j].gyro = Some([ itm.x, itm.y, itm.z ]); }
+                                else if group == &GroupId::Accelerometer { final_data[data_index + j].accl = Some([ itm.x, itm.y, itm.z ]); }
+                                else if group == &GroupId::Magnetometer  { final_data[data_index + j].magn = Some([ itm.x, itm.y, itm.z ]); }
+                            }
+                        },
+                        // Insta360
+                        TagValue::Vec_TimeVector3_f64(arr) => {
+                            for (j, v) in arr.get().iter().enumerate() {
+                                if final_data.len() <= data_index + j {
+                                    final_data.resize_with(data_index + j + 1, Default::default);
+                                    final_data[data_index + j].timestamp_ms = v.t * 1000.0;
+                                    if !accurate_ts {
+                                        if first_timestamp.is_none() {
+                                            first_timestamp = Some(final_data[data_index + j].timestamp_ms);
                                         }
+                                        final_data[data_index + j].timestamp_ms -= first_timestamp.unwrap();
                                     }
-                                    let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
-                                         if group == &GroupId::Gyroscope     { final_data[data_index + j].gyro = Some([ itm.x, itm.y, itm.z ]); }
-                                    else if group == &GroupId::Accelerometer { final_data[data_index + j].accl = Some([ itm.x, itm.y, itm.z ]); }
-                                    else if group == &GroupId::Magnetometer  { final_data[data_index + j].magn = Some([ itm.x, itm.y, itm.z ]); }
                                 }
-                            },
-                            _ => ()
-                        }
+                                let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
+                                     if group == &GroupId::Gyroscope     { final_data[data_index + j].gyro = Some([ itm.x, itm.y, itm.z ]); }
+                                else if group == &GroupId::Accelerometer { final_data[data_index + j].accl = Some([ itm.x, itm.y, itm.z ]); }
+                                else if group == &GroupId::Magnetometer  { final_data[data_index + j].magn = Some([ itm.x, itm.y, itm.z ]); }
+                            }
+                        },
+                        _ => ()
                     }
                 }
             }
-            if sample_evenly_spaced {
-                // GoPro's readings are spaced by the camera's clock (`GoPro::get_avg_sample_duration`), its gyroscope's
-                let stamp_us = grouped_tag_map.get(&GroupId::Gyroscope).filter(|_| is_gopro).and_then(crate::gopro::GoPro::stamp_us);
-                evenly_spaced.push((data_index, (info, stamp_us, 0)));
-                evenly_spaced_duration_ms += info.duration_ms;
-            }
-            data_index = final_data.len();
         }
+        if sample_evenly_spaced {
+            // GoPro's readings are spaced by the camera's clock (`GoPro::get_avg_sample_duration`), its gyroscope's
+            let stamp_us = grouped_tag_map.get(&GroupId::Gyroscope).filter(|_| is_gopro).and_then(crate::gopro::GoPro::stamp_us);
+            evenly_spaced.push((data_index, (info, stamp_us, 0)));
+            evenly_spaced_duration_ms += info.duration_ms;
+        }
+        data_index = final_data.len();
     }
 
     if fix_timestamps && !final_data.is_empty() {
         let avg_diff = {
             if is_gopro {
-                crate::gopro::GoPro::get_avg_sample_duration(input.samples.as_ref().unwrap(), &GroupId::Gyroscope)
+                crate::gopro::GoPro::get_avg_sample_duration(&input.samples, &GroupId::Gyroscope)
             } else {
                 // The readings span the samples they came in
                 Some(evenly_spaced_duration_ms / final_data.len() as f64)
@@ -802,178 +1002,177 @@ pub fn imu_readings(input: &crate::Input, orientation: Option<String>) -> Result
     let accurate_ts = input.has_accurate_timestamps();
 
     let mut timestamp = if input.camera_type() == "GoPro" {
-        crate::gopro::GoPro::imu_start_times_ms(input.samples.as_deref().unwrap_or_default())
+        crate::gopro::GoPro::imu_start_times_ms(&input.samples)
     } else { (0.0, 0.0, 0.0) };
 
     let mut readings = ImuReadings::default();
 
-    if let Some(ref samples) = input.samples {
-        let mut reading_duration =
-        if input.camera_type() == "GoPro" {
-            (
-                crate::gopro::GoPro::get_avg_sample_duration(samples, &GroupId::Gyroscope),
-                crate::gopro::GoPro::get_avg_sample_duration(samples, &GroupId::Accelerometer),
-                crate::gopro::GoPro::get_avg_sample_duration(samples, &GroupId::Magnetometer),
-            )
-        } else {
-            // Each sensor's readings span the samples they came in, which `time_before_readings` advances the readings
-            // past the time of any others
-            let mut total_len = (0, 0, 0);
-            let mut total_duration_ms = (0.0, 0.0, 0.0);
-            for info in samples {
-                let Some(ref grouped_tag_map) = info.tag_map else { continue };
-                for (group, map) in grouped_tag_map {
-                    let len = match map.get(&TagId::Data).map(|taginfo| &taginfo.value) {
-                        Some(TagValue::Vec_Vector3_i16(arr)) => arr.get().len(),
-                        Some(TagValue::Vec_Vector3_f32(arr)) => arr.get().len(),
-                        _ => 0
-                    };
-                    if len == 0 { continue; }
-                    match group {
-                        GroupId::Gyroscope     => { total_len.0 += len; total_duration_ms.0 += info.duration_ms; },
-                        GroupId::Accelerometer => { total_len.1 += len; total_duration_ms.1 += info.duration_ms; },
-                        GroupId::Magnetometer  => { total_len.2 += len; total_duration_ms.2 += info.duration_ms; },
-                        _ => {}
-                    }
-                }
-            }
-            (
-                if total_len.0 > 0 { Some(total_duration_ms.0 / total_len.0 as f64) } else { None },
-                if total_len.1 > 0 { Some(total_duration_ms.1 / total_len.1 as f64) } else { None },
-                if total_len.2 > 0 { Some(total_duration_ms.2 / total_len.2 as f64) } else { None }
-            )
-        };
-        log::debug!("Reading duration: {:?}", reading_duration);
-        if let Some(grd) = reading_duration.0 {
-            if let Some(ard) = reading_duration.1 {
-                if (grd - ard).abs() < 0.1 {
-                    reading_duration.0 = Some(grd.max(ard));
-                    reading_duration.1 = Some(grd.max(ard));
-                }
-            }
-            if let Some(mrd) = reading_duration.2 {
-                if (grd - mrd).abs() < 0.1 {
-                    reading_duration.0 = Some(grd.max(mrd));
-                    reading_duration.2 = Some(grd.max(mrd));
+    let samples = &input.samples;
+    let mut reading_duration =
+    if input.camera_type() == "GoPro" {
+        (
+            crate::gopro::GoPro::get_avg_sample_duration(samples, &GroupId::Gyroscope),
+            crate::gopro::GoPro::get_avg_sample_duration(samples, &GroupId::Accelerometer),
+            crate::gopro::GoPro::get_avg_sample_duration(samples, &GroupId::Magnetometer),
+        )
+    } else {
+        // Each sensor's readings span the samples they came in, which `time_before_readings` advances the readings
+        // past the time of any others
+        let mut total_len = (0, 0, 0);
+        let mut total_duration_ms = (0.0, 0.0, 0.0);
+        for info in samples {
+            let Some(ref grouped_tag_map) = info.tag_map else { continue };
+            for (group, map) in grouped_tag_map {
+                let len = match map.get(&TagId::Data).map(|taginfo| &taginfo.value) {
+                    Some(TagValue::Vec_Vector3_i16(arr)) => arr.get().len(),
+                    Some(TagValue::Vec_Vector3_f32(arr)) => arr.get().len(),
+                    _ => 0
+                };
+                if len == 0 { continue; }
+                match group {
+                    GroupId::Gyroscope     => { total_len.0 += len; total_duration_ms.0 += info.duration_ms; },
+                    GroupId::Accelerometer => { total_len.1 += len; total_duration_ms.1 += info.duration_ms; },
+                    GroupId::Magnetometer  => { total_len.2 += len; total_duration_ms.2 += info.duration_ms; },
+                    _ => {}
                 }
             }
         }
+        (
+            if total_len.0 > 0 { Some(total_duration_ms.0 / total_len.0 as f64) } else { None },
+            if total_len.1 > 0 { Some(total_duration_ms.1 / total_len.1 as f64) } else { None },
+            if total_len.2 > 0 { Some(total_duration_ms.2 / total_len.2 as f64) } else { None }
+        )
+    };
+    log::debug!("Reading duration: {:?}", reading_duration);
+    if let Some(grd) = reading_duration.0 {
+        if let Some(ard) = reading_duration.1 {
+            if (grd - ard).abs() < 0.1 {
+                reading_duration.0 = Some(grd.max(ard));
+                reading_duration.1 = Some(grd.max(ard));
+            }
+        }
+        if let Some(mrd) = reading_duration.2 {
+            if (grd - mrd).abs() < 0.1 {
+                reading_duration.0 = Some(grd.max(mrd));
+                reading_duration.2 = Some(grd.max(mrd));
+            }
+        }
+    }
 
-        // Each sensor's last sample of evenly spaced readings (`time_before_readings`). GoPro's timelines start where the
-        // camera's own stamps put them (`GoPro::imu_start_times_ms`), the others at their first sample's time
-        let mut last_sample: (Option<EvenlySpaced>, Option<EvenlySpaced>, Option<EvenlySpaced>) = (None, None, None);
-        let is_gopro = input.camera_type() == "GoPro";
+    // Each sensor's last sample of evenly spaced readings (`time_before_readings`). GoPro's timelines start where the
+    // camera's own stamps put them (`GoPro::imu_start_times_ms`), the others at their first sample's time
+    let mut last_sample: (Option<EvenlySpaced>, Option<EvenlySpaced>, Option<EvenlySpaced>) = (None, None, None);
+    let is_gopro = input.camera_type() == "GoPro";
 
-        for (sample_pos, info) in samples.iter().enumerate() {
-            if info.tag_map.is_none() { continue; }
+    for (sample_pos, info) in samples.iter().enumerate() {
+        if info.tag_map.is_none() { continue; }
 
-            let grouped_tag_map = info.tag_map.as_ref().unwrap();
+        let grouped_tag_map = info.tag_map.as_ref().unwrap();
 
-            for (group, map) in grouped_tag_map {
-                if group == &GroupId::Gyroscope || group == &GroupId::Accelerometer || group == &GroupId::Magnetometer {
-                    let raw2unit = crate::try_block!(f64, {
-                        match &map.get(&TagId::Scale)?.value {
-                            TagValue::i16(v) => *v.get() as f64,
-                            TagValue::f32(v) => *v.get() as f64,
-                            TagValue::f64(v) => *v.get(),
-                            _ => 1.0
-                        }
-                    }).unwrap_or(1.0);
-
-                    let unit2deg = crate::try_block!(f64, {
-                        match (map.get_t(TagId::Unit) as Option<&String>)?.as_str() {
-                            "rad/s" => 180.0 / std::f64::consts::PI, // rad to deg
-                            "g" => 9.80665, // g to m/s²
-                            _ => 1.0
-                        }
-                    }).unwrap_or(1.0);
-
-                    let mut io = match map.get_t(TagId::Orientation) as Option<&String> {
-                        Some(v) if v.len() == 3 => v.clone(),
-                        _ => "XYZ".into()
-                    };
-                    io = input.normalize_imu_orientation(io);
-                    if let Some(imuo) = &orientation {
-                        io = imuo.clone();
+        for (group, map) in grouped_tag_map {
+            if group == &GroupId::Gyroscope || group == &GroupId::Accelerometer || group == &GroupId::Magnetometer {
+                let raw2unit = crate::try_block!(f64, {
+                    match &map.get(&TagId::Scale)?.value {
+                        TagValue::i16(v) => *v.get() as f64,
+                        TagValue::f32(v) => *v.get() as f64,
+                        TagValue::f64(v) => *v.get(),
+                        _ => 1.0
                     }
-                    let io = io.as_bytes();
+                }).unwrap_or(1.0);
 
-                    // The video frame of each reading, where the format records it (`READING_FRAMES`)
-                    let frames = map.get_t(TagId::Custom(READING_FRAMES.into())) as Option<&Vec<u64>>;
-                    let origin = |j: usize| ReadingOrigin { sample: sample_pos, frame: frames.and_then(|f| f.get(j).copied()) };
-                    if let Some(taginfo) = map.get(&TagId::Data) {
-                        let evenly_spaced = match &taginfo.value {
-                            TagValue::Vec_Vector3_i16(arr) => arr.get().len(),
-                            TagValue::Vec_Vector3_f32(arr) => arr.get().len(),
-                            _ => 0
+                let unit2deg = crate::try_block!(f64, {
+                    match (map.get_t(TagId::Unit) as Option<&String>)?.as_str() {
+                        "rad/s" => 180.0 / std::f64::consts::PI, // rad to deg
+                        "g" => 9.80665, // g to m/s²
+                        _ => 1.0
+                    }
+                }).unwrap_or(1.0);
+
+                let mut io = match map.get_t(TagId::Orientation) as Option<&String> {
+                    Some(v) if v.len() == 3 => v.clone(),
+                    _ => "XYZ".into()
+                };
+                io = input.normalize_imu_orientation(io);
+                if let Some(imuo) = &orientation {
+                    io = imuo.clone();
+                }
+                let io = io.as_bytes();
+
+                // The video frame of each reading, where the format records it (`READING_FRAMES`)
+                let frames = map.get_t(TagId::Custom(READING_FRAMES.into())) as Option<&Vec<u64>>;
+                let origin = |j: usize| ReadingOrigin { sample: sample_pos, frame: frames.and_then(|f| f.get(j).copied()) };
+                if let Some(taginfo) = map.get(&TagId::Data) {
+                    let evenly_spaced = match &taginfo.value {
+                        TagValue::Vec_Vector3_i16(arr) => arr.get().len(),
+                        TagValue::Vec_Vector3_f32(arr) => arr.get().len(),
+                        _ => 0
+                    };
+                    if evenly_spaced > 0 {
+                        let (timeline_ms, last, reading_ms) = match group {
+                            GroupId::Gyroscope     => (&mut timestamp.0, &mut last_sample.0, reading_duration.0),
+                            GroupId::Accelerometer => (&mut timestamp.1, &mut last_sample.1, reading_duration.1),
+                            _                      => (&mut timestamp.2, &mut last_sample.2, reading_duration.2),
                         };
-                        if evenly_spaced > 0 {
-                            let (timeline_ms, last, reading_ms) = match group {
-                                GroupId::Gyroscope     => (&mut timestamp.0, &mut last_sample.0, reading_duration.0),
-                                GroupId::Accelerometer => (&mut timestamp.1, &mut last_sample.1, reading_duration.1),
-                                _                      => (&mut timestamp.2, &mut last_sample.2, reading_duration.2),
-                            };
-                            let sample = (info, if is_gopro { crate::gopro::GoPro::stamp_us(map) } else { None }, evenly_spaced);
-                            match last.replace(sample) {
-                                Some(previous) => *timeline_ms += time_before_readings(previous, sample, reading_ms.unwrap_or_default()),
-                                None if !is_gopro => *timeline_ms = info.timestamp_ms,
-                                None => {}
+                        let sample = (info, if is_gopro { crate::gopro::GoPro::stamp_us(map) } else { None }, evenly_spaced);
+                        match last.replace(sample) {
+                            Some(previous) => *timeline_ms += time_before_readings(previous, sample, reading_ms.unwrap_or_default()),
+                            None if !is_gopro => *timeline_ms = info.timestamp_ms,
+                            None => {}
+                        }
+                    }
+                    let sensor = match group {
+                        GroupId::Gyroscope     => &mut readings.gyro,
+                        GroupId::Accelerometer => &mut readings.accl,
+                        _                      => &mut readings.magn,
+                    };
+                    match &taginfo.value {
+                        // Sony and GoPro
+                        TagValue::Vec_Vector3_i16(arr) => {
+                            let arr = arr.get();
+
+                            for (j, v) in arr.iter().enumerate() {
+                                let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
+                                let (timeline_ms, reading_ms) = match group {
+                                    GroupId::Gyroscope     => (&mut timestamp.0, reading_duration.0),
+                                    GroupId::Accelerometer => (&mut timestamp.1, reading_duration.1),
+                                    _                      => (&mut timestamp.2, reading_duration.2),
+                                };
+                                sensor.insert((*timeline_ms * 1000.0f64).round() as i64, (itm, origin(j)));
+                                *timeline_ms += reading_ms.unwrap();
                             }
-                        }
-                        let sensor = match group {
-                            GroupId::Gyroscope     => &mut readings.gyro,
-                            GroupId::Accelerometer => &mut readings.accl,
-                            _                      => &mut readings.magn,
-                        };
-                        match &taginfo.value {
-                            // Sony and GoPro
-                            TagValue::Vec_Vector3_i16(arr) => {
-                                let arr = arr.get();
+                        },
+                        // Canon
+                        TagValue::Vec_Vector3_f32(arr) => {
+                            let arr = arr.get();
 
-                                for (j, v) in arr.iter().enumerate() {
-                                    let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
-                                    let (timeline_ms, reading_ms) = match group {
-                                        GroupId::Gyroscope     => (&mut timestamp.0, reading_duration.0),
-                                        GroupId::Accelerometer => (&mut timestamp.1, reading_duration.1),
-                                        _                      => (&mut timestamp.2, reading_duration.2),
-                                    };
-                                    sensor.insert((*timeline_ms * 1000.0f64).round() as i64, (itm, origin(j)));
-                                    *timeline_ms += reading_ms.unwrap();
-                                }
-                            },
-                            // Canon
-                            TagValue::Vec_Vector3_f32(arr) => {
-                                let arr = arr.get();
-
-                                for (j, v) in arr.iter().enumerate() {
-                                    let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
-                                    let (timeline_ms, reading_ms) = match group {
-                                        GroupId::Gyroscope     => (&mut timestamp.0, reading_duration.0),
-                                        GroupId::Accelerometer => (&mut timestamp.1, reading_duration.1),
-                                        _                      => (&mut timestamp.2, reading_duration.2),
-                                    };
-                                    sensor.insert((*timeline_ms * 1000.0f64).round() as i64, (itm, origin(j)));
-                                    *timeline_ms += reading_ms.unwrap();
-                                }
-                            },
-                            TagValue::Vec_TimeVector3_f64(arr) => {
-                                for (j, v) in arr.get().iter().enumerate() {
-                                    let mut timestamp_ms = v.t * 1000.0;
-                                    if !accurate_ts {
-                                        if first_timestamp.is_none() {
-                                            first_timestamp = Some(timestamp_ms);
-                                        }
-                                        timestamp_ms -= first_timestamp.unwrap();
+                            for (j, v) in arr.iter().enumerate() {
+                                let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
+                                let (timeline_ms, reading_ms) = match group {
+                                    GroupId::Gyroscope     => (&mut timestamp.0, reading_duration.0),
+                                    GroupId::Accelerometer => (&mut timestamp.1, reading_duration.1),
+                                    _                      => (&mut timestamp.2, reading_duration.2),
+                                };
+                                sensor.insert((*timeline_ms * 1000.0f64).round() as i64, (itm, origin(j)));
+                                *timeline_ms += reading_ms.unwrap();
+                            }
+                        },
+                        TagValue::Vec_TimeVector3_f64(arr) => {
+                            for (j, v) in arr.get().iter().enumerate() {
+                                let mut timestamp_ms = v.t * 1000.0;
+                                if !accurate_ts {
+                                    if first_timestamp.is_none() {
+                                        first_timestamp = Some(timestamp_ms);
                                     }
-
-                                    let timestamp_us = (timestamp_ms * 1000.0).round() as i64;
-
-                                    let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
-                                    sensor.insert(timestamp_us, (itm, origin(j)));
+                                    timestamp_ms -= first_timestamp.unwrap();
                                 }
-                            },
-                            _ => ()
-                        }
+
+                                let timestamp_us = (timestamp_ms * 1000.0).round() as i64;
+
+                                let itm = v.clone().into_scaled(&raw2unit, &unit2deg).orient(io);
+                                sensor.insert(timestamp_us, (itm, origin(j)));
+                            }
+                        },
+                        _ => ()
                     }
                 }
             }
@@ -1351,5 +1550,37 @@ mod tests {
         let mut other = mdhd_hdlr(1, 0, "GoPro TCD");
         patch_mdhd_timescale(&mut other);
         assert_eq!(other, mdhd_hdlr(1, 0, "GoPro TCD"));
+    }
+
+    /// A stream that counts the bytes read from it
+    struct Counted<R> { inner: R, read: u64 }
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+    impl<R: Seek> Seek for Counted<R> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> { self.inner.seek(pos) }
+    }
+
+    /// DJI's Osmo 360 writes a box of its own (`camd`) after the index, larger than the end `parse_mp4` reads of a file
+    /// of its size: the index is still found, without reading the whole file
+    #[test]
+    fn the_index_is_found_before_a_large_box_after_it() {
+        let boxed = |typ: &[u8], body: Vec<u8>| [&(body.len() as u32 + 8).to_be_bytes()[..], typ, &body].concat();
+        let mut mvhd = vec![0; 4 + 8]; // The version, flags and dates
+        mvhd.extend(600u32.to_be_bytes()); // The timescale
+        mvhd.extend([0; 100 - 16]);
+        let media = 40 << 20;
+        let mut mdat = [&1u32.to_be_bytes()[..], b"mdat", &(16 + media as u64).to_be_bytes()].concat(); // A large box
+        mdat.resize(16 + media, 0);
+        let file = [boxed(b"ftyp", b"isom\0\0\0\0isom".to_vec()), mdat, boxed(b"moov", boxed(b"mvhd", mvhd)), boxed(b"camd", vec![7; 20 << 20])].concat();
+        let mut stream = Counted { inner: Cursor::new(&file), read: 0 };
+        let context = parse_mp4(&mut stream, file.len() as u64).unwrap();
+        assert_eq!(context.timescale.map(|t| t.0), Some(600));
+        // Both ends, as far back as the index: not the whole file
+        assert!(stream.read < file.len() as u64, "read {} of the {} bytes", stream.read, file.len());
     }
 }

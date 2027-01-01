@@ -34,7 +34,10 @@ pub mod util;
 pub mod filesystem;
 mod mxf;
 
+pub use dji::probe_color_mode as probe_dji_color_mode;
+
 use std::io::*;
+use std::ops::ControlFlow;
 use std::sync::{ Arc, atomic::AtomicBool };
 use std::collections::HashSet;
 use util::*;
@@ -68,7 +71,7 @@ macro_rules! impl_formats {
         }
         pub struct Input {
             inner: SupportedFormats,
-            pub samples: Option<Vec<SampleInfo>>,
+            pub samples: Vec<SampleInfo>,
             /// The file's segment table, `Err` with why it can't be used when the file has one that isn't valid for it
             segment_table: Option<segment_table::Found>,
             /// Whether the readings are at the frames of the table's segments (`readings_at_table_frames`)
@@ -78,7 +81,23 @@ macro_rules! impl_formats {
             pub fn from_stream<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>) -> Result<Input> {
                 Self::from_stream_with_options(stream, size, filepath, progress_cb, cancel_flag, InputOptions::default())
             }
+            /// Reads the telemetry of the file. An error for one of no format a parser reads (of kind
+            /// [`ErrorKind::Unsupported`]: the file has no telemetry known here), for one its parser or `stream` can't read,
+            /// and, of kind [`ErrorKind::Interrupted`], once `cancel_flag` is set. The flag is only read: it's the
+            /// caller's alone to set, also when the parse ends early by itself (`InputOptions::probe_only`)
             pub fn from_stream_with_options<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
+                util::check_cancelled(&cancel_flag)?;
+                let mut source = util::Source::new(stream);
+                let input = Self::read(&mut source, size, filepath.as_ref(), progress_cb, cancel_flag.clone(), options);
+                // Whatever came of a parse that was stopped, an error of its parser or its reader among them, it was stopped
+                util::check_cancelled(&cancel_flag)?;
+                // And one whose reader failed has failed
+                match source.error {
+                    Some(e) => Err(Error::new(e.kind(), format!("Failed to read {}: {e}", filepath.as_ref().display()))),
+                    None => input,
+                }
+            }
+            fn read<T: Read + Seek, P: AsRef<std::path::Path>, F: Fn(f64)>(stream: &mut T, size: u64, filepath: P, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: InputOptions) -> Result<Input> {
                 let read_mb = if size > 100u64*1024*1024*1024 { // If file is greater than 100 GB, read 500 MB header/footer
                     500
                 } else if size > 60u64*1024*1024*1024 { // If file is greater than 60 GB, read 220 MB header/footer
@@ -91,6 +110,7 @@ macro_rules! impl_formats {
                     5
                 };
                 let buf = util::read_beginning_and_end(stream, size, read_mb*1024*1024)?;
+                util::check_cancelled(&cancel_flag)?;
                 if buf.is_empty() {
                     return Err(Error::new(ErrorKind::Other, "File is empty or there was an error trying to load it."));
                 }
@@ -108,8 +128,13 @@ macro_rules! impl_formats {
                             // The file's two ends read for detecting its format, up to 2 × 500 MB, aren't kept for its parse
                             drop(buf);
                             let probe_only = options.probe_only;
+                            let samples = x.parse(stream, size, progress_cb, cancel_flag, options)
+                                .map_err(|e| match e.kind() {
+                                    ErrorKind::Interrupted => e,
+                                    kind => Error::new(kind, format!("Failed to parse {} as {}: {e}", filepath.as_ref().display(), stringify!($name))),
+                                })?;
                             let mut input = Input {
-                                samples: x.parse(stream, size, progress_cb, cancel_flag, options).map_err(|e| log::error!("Failed to parse {} as {}: {e}", filepath.as_ref().display(), stringify!($name))).ok(),
+                                samples,
                                 inner: SupportedFormats::$name(x),
                                 segment_table: None,
                                 readings_at_table_frames: true,
@@ -127,18 +152,19 @@ macro_rules! impl_formats {
                 )*}
                 // If nothing was detected, check if there's a file with the same name but different extension
                 if !options.dont_look_for_sidecar_files {
+                    let probe_only = options.probe_only;
                     if let Some(path) = filepath.as_ref().to_str() {
-                        if ext.as_deref() == Some("mp4") || ext.as_deref() == Some("mov") || ext.as_deref() == Some("mkv") {
+                        if matches!(ext.as_deref(), Some("mp4" | "mov" | "mkv" | "r3d" | "nev")) {
                             // jsonl first: it carries the full per-frame protobuf telemetry
                             // (lens profile, timing, IBIS/OIS), so when a clip has both it is
                             // the one the user meant.
                             for try_ext in ["jsonl", "gcsv", "bbl", "bfl", "csv", "JSONL", "GCSV", "BBL", "BFL", "CSV"] {
                                 if let Some(gyro_path) = filesystem::file_with_extension(path, try_ext) {
                                     if let Ok(mut f) = filesystem::open_file(&gyro_path) {
-                                        let mut input = Self::from_stream(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag)?;
+                                        let mut input = Self::from_stream_with_options(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag, options)?;
                                         // The log is the video's telemetry: its segments are the video's (a
                                         // probe reads none, as above)
-                                        if !options.probe_only {
+                                        if !probe_only {
                                             input.read_video_segment_table(stream, size, &mut f.file, f.size, &gyro_path);
                                         }
                                         return Ok(input);
@@ -148,12 +174,12 @@ macro_rules! impl_formats {
                         }
                         if let Some(gyro_path) = util::find_gcsv_sidecar_for_image_sequence(path, ext.as_deref()) {
                             if let Ok(mut f) = filesystem::open_file(&gyro_path) {
-                                return Self::from_stream(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag);
+                                return Self::from_stream_with_options(&mut f.file, f.size, &gyro_path, progress_cb, cancel_flag, options);
                             }
                         }
                     }
                 }
-                return Err(Error::new(ErrorKind::Other, "Unsupported file format"));
+                return Err(Error::new(ErrorKind::Unsupported, "Unsupported file format"));
             }
             /// The segment table of the file (`segment_table`), when it has one that is valid for it
             pub fn segment_table(&self) -> Option<&segment_table::SegmentTable> {
@@ -263,3 +289,8 @@ impl_formats! {
     Freefly   => freefly::Freefly,
     Zcam      => zcam::Zcam,
 }
+
+#[cfg(test)]
+mod parse_tests;
+#[cfg(test)]
+mod test_files;

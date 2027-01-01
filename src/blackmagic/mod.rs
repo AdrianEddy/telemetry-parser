@@ -235,10 +235,9 @@ impl BlackmagicBraw {
                 util::insert_tag(&mut map, tag!(parsed GroupId::Default, TagId::Metadata, "Metadata", Json, |v| serde_json::to_string(v).unwrap(), md, vec![]), &options);
                 info.tag_map = Some(map);
                 samples.push(info);
-                if options.probe_only {
-                    cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                return util::enough_when(options.probe_only);
             }
+            ControlFlow::Continue(())
         }, cancel_flag.clone());
 
         // The readings are timed on the capture timeline, as the sensor captures the frames: frame k from k / the rate
@@ -248,7 +247,6 @@ impl BlackmagicBraw {
         if let Some(fr) = capture_rate.filter(|_| sensor_rate.is_some()).map(|rate| rate.fps()) {
             util::insert_tag(&mut map, tag!(parsed GroupId::Default, TagId::FrameRate, "Frame rate", f64, |v| format!("{:?}", v), fr, vec![]), &options);
         }
-        let cancel_flag2 = cancel_flag.clone();
         // A reading is timed by its sample, on the clock of the frames (the Blackmagic RAW SDK's motion sample i is at
         // i / its rate on the frames' timeline): a frame's time is when its first row is imaged, the middle of the row's
         // exposure whatever the shutter (gyroflow's sync on the frames the SDK decodes finds the readings within a few
@@ -281,9 +279,7 @@ impl BlackmagicBraw {
                     }
                 });
             }
-            if options.probe_only {
-                cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            util::enough_when(options.probe_only)
         }, cancel_flag)?;
 
 

@@ -4,7 +4,7 @@
 pub mod klv;
 
 mod eac;
-mod fusion;
+pub(crate) mod fusion;
 mod legacy;
 mod lens_profile;
 mod udta;
@@ -160,6 +160,7 @@ impl GoPro {
             let mut data = Vec::with_capacity(util::in_memory(size)?);
             stream.read_to_end(&mut data)?;
             for pos in memmem::find_iter(&data, b"DEVC") {
+                util::check_cancelled(&cancel_flag)?;
                 let chunk = &data[pos..];
                 if Self::detect_metadata(chunk) {
                     let next = memmem::find(&chunk[8..], b"DEVC").unwrap_or(chunk.len() - 8) + 8;
@@ -174,7 +175,6 @@ impl GoPro {
                 }
             }
         } else {
-            let cancel_flag2 = cancel_flag.clone();
             let ctx = util::get_metadata_track_samples(stream, size, true, |mut info: SampleInfo, data: &[u8], file_position: u64, _video_md: Option<&VideoMetadata>| {
                 if size > 0 {
                     progress_cb(file_position as f64 / size as f64);
@@ -186,9 +186,7 @@ impl GoPro {
                         samples.push(info);
                     }
                 }
-                if options.probe_only {
-                    cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                util::enough_when(options.probe_only)
             }, cancel_flag)?;
             if !ctx.tracks.is_empty() {
                 fps = util::get_fps_from_track(&ctx.tracks[0]);
@@ -622,7 +620,7 @@ mod tests {
         let options = crate::InputOptions { dont_look_for_sidecar_files: true, ..Default::default() };
         let input = Input::from_stream_with_options(&mut Cursor::new(file), size, "GOPR0001.MP4", |_| (), Default::default(), options).ok()?;
         assert_eq!(input.camera_type(), "GoPro");
-        let map = input.samples.as_ref()?.first()?.tag_map.as_ref()?.get(&GroupId::Default)?;
+        let map = input.samples.first()?.tag_map.as_ref()?.get(&GroupId::Default)?;
         let text = |key: &[u8; 4]| (map.get_t(TagId::Unknown(u32::from_be_bytes(*key))) as Option<&String>).cloned();
         Some((input.camera_model().cloned(), text(b"VFOV"), text(b"FMWR")))
     }

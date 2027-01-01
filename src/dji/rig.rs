@@ -13,7 +13,7 @@
 
 use video_types::{geometry::{
     Affine2, Blend, BlendMode, Intrinsics, Lens, LensModel, MAX_MASK_POINTS, MaskPolarity, MaskPoly, Picture,
-    Projection, ProjectionKind, Quat, Readout, ThermalFocal,
+    Projection, ProjectionKind, Quat, Readout, Rect, ThermalFocal,
 }};
 
 use crate::rig::{CameraRig, Housing, RigPicture, RigVariant, VariantKind};
@@ -21,6 +21,18 @@ use crate::rig::{CameraRig, Housing, RigPicture, RigVariant, VariantKind};
 /// The step [`validity_rad`] walks the calibration's radius in: a hundredth of
 /// a degree, a fifth of a pixel at these focal lengths.
 const VALIDITY_STEP_DEG: f64 = 0.01;
+
+/// Ratio of Osmo 360 `digital_focal_length` to sensor stream width (`fx / W`).
+/// On an Osmo 360, 8K (`3840`) writes `dfl ≈ 1061.6` (`3840 * 0.2764537`) and
+/// 6K (`3000`, cropped from `3776`) writes `dfl ≈ 829.4` (`3000 * 0.2764537`).
+const OSMO_360_DFL_TO_WIDTH: f64 = 0.2764537;
+
+/// Effective active square width of the Osmo 360 6K sensor crop inside its
+/// `3840×3840` calibration frame (`32 px` cropped symmetrically on each side).
+const OSMO_360_6K_CROP_SPAN: f64 = 3776.0;
+
+/// Bisection steps for [`validity_rad`] once the edge angle is bracketed.
+const VALIDITY_BISECT_ITERS: usize = 32;
 
 /// How far from its axis a lens's picture is READ — image validity.
 ///
@@ -30,46 +42,163 @@ const VALIDITY_STEP_DEG: f64 = 0.01;
 /// clip's calibration), and the picture is bright to within a degree of it
 /// (azimuth-averaged luma flat to 99° on the Osmo 360 and to 99.5° on the
 /// Osmo 360 II). So the validity is the frame, stated as the angle at which
-/// the calibration's own radius reaches the frame's NEAREST edge — the
-/// largest θ at which every direction still lands on a pixel that exists:
-/// 98.56° / 99.12° on the Osmo 360's two lenses, 99.61° / 99.58° on the
-/// Avata 360's, 98.96° / 99.00° on the Osmo 360 II's — or the angle the
-/// polynomial turns over at, if it does so first (no body here does). Both
-/// are read off the clip; nothing is a fitted constant. The frame's corners
-/// reach further and are cut by this.
+/// the calibration's own radius reaches the visible frame's NEAREST edge — the
+/// largest θ at which every direction still lands on a pixel that exists inside
+/// the coded picture (honouring any cropped `calib_to_picture` such as the Osmo
+/// 360's 6K `3776` crop) — or the angle the polynomial turns over at, if it
+/// does so first (no body here does). Both are read off the clip; nothing is a
+/// fitted constant. The frame's corners reach further and are cut by this.
+///
+/// Once the `0.01°` walk brackets the edge, bisection pins the returned angle
+/// so `θ_d(validity) <= r_max` strictly inside the coded picture.
 ///
 /// Radial only, each axis with its own focal: the tangential terms move a
 /// rim sample by a fraction of a pixel and cannot change which edge is
 /// nearest. `None` when the radius never reaches the frame — a calibration
 /// describing a picture wholly inside its own edge is not one of these
 /// cameras'.
-fn validity_rad(d: &RawDewarp, k: &[f64; 5]) -> Option<f64> {
+fn validity_rad(
+    d: &RawDewarp,
+    k: &[f64; 5],
+    calib_to_picture: Affine2,
+    picture_dim: Option<(u32, u32)>,
+) -> Option<f64> {
     let theta_d = |theta: f64| -> f64 {
         let t2 = theta * theta;
         theta * (1.0 + k[0] * t2 + k[1] * t2.powi(2) + k[2] * t2.powi(3) + k[3] * t2.powi(4) + k[4] * t2.powi(5))
     };
+    let (x0, x1, y0, y1) = visible_calib_bounds(d, calib_to_picture, picture_dim)?;
     // `r = f·θ_d`, so the edge is reached where `θ_d` reaches `edge / f`, per
-    // axis; the nearer of the two is the limit.
-    let target = (d.cx.min(d.width - d.cx) / d.fx).min(d.cy.min(d.height - d.cy) / d.fy);
+    // axis; the nearer of the four visible edges is the limit.
+    let target = ((d.cx - x0) / d.fx)
+        .min((x1 - d.cx) / d.fx)
+        .min((d.cy - y0) / d.fy)
+        .min((y1 - d.cy) / d.fy);
     if !(target > 0.0) {
         return None;
     }
     let step = VALIDITY_STEP_DEG.to_radians();
+    let mut prev_theta = 0.0;
     let mut prev = 0.0;
     let mut theta = step;
     while theta <= std::f64::consts::PI {
         let td = theta_d(theta);
         if td < prev {
             // The polynomial folds: past here it re-reads the interior.
-            return Some(theta - step);
+            return Some(prev_theta);
         }
         if td >= target {
-            return Some(theta);
+            let (mut lo, mut hi) = (prev_theta, theta);
+            for _ in 0..VALIDITY_BISECT_ITERS {
+                let mid = 0.5 * (lo + hi);
+                if theta_d(mid) <= target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(lo);
         }
+        prev_theta = theta;
         prev = td;
         theta += step;
     }
     None
+}
+
+/// Calibration-space rectangle `[x0, x1] × [y0, y1]` visible through
+/// `calib_to_picture` inside the coded picture of size `picture_dim`, clipped
+/// to `[0, d.width] × [0, d.height]`.
+fn visible_calib_bounds(
+    d: &RawDewarp,
+    calib_to_picture: Affine2,
+    picture_dim: Option<(u32, u32)>,
+) -> Option<(f64, f64, f64, f64)> {
+    let Some((w, h)) = picture_dim else {
+        return Some((0.0, d.width, 0.0, d.height));
+    };
+    let inv = calib_to_picture.inverse()?;
+    let (wf, hf) = (f64::from(w), f64::from(h));
+    let corners = [inv.apply([0.0, 0.0]), inv.apply([wf, 0.0]), inv.apply([wf, hf]), inv.apply([0.0, hf])];
+    let min_x = corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min).max(0.0);
+    let max_x = corners.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max).min(d.width);
+    let min_y = corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min).max(0.0);
+    let max_y = corners.iter().map(|c| c[1]).fold(f64::NEG_INFINITY, f64::max).min(d.height);
+    (max_x > min_x && max_y > min_y).then_some((min_x, max_x, min_y, max_y))
+}
+
+/// Centered uniform scaling `calib -> picture`: scales `calib_dim` by `s`
+/// about its centre into a `w × h` picture.
+fn centered_scale(s: f64, calib_w: f64, calib_h: f64, w: u32, h: u32) -> Affine2 {
+    Affine2 {
+        a: [[s, 0.0], [0.0, s]],
+        t: [0.5 * (f64::from(w) - calib_w * s), 0.5 * (f64::from(h) - calib_h * s)],
+    }
+}
+
+/// Product-guarded calibration-to-picture mapping for one lens.
+///
+/// Full-frame scaling is ALWAYS the default so models whose downscale uses the
+/// whole sensor (Avata 360 `3000×3000`, Osmo 360 II) or clips with missing
+/// `digital_focal_length` stay exact. Only the verified Osmo 360 6K sensor crop
+/// (`3776 -> 3000`, confirmed by `dfl`), Osmo 360 non-proxy `dfl` modes, and
+/// Osmo 360 `.LRF` proxies (`6K` vs `8K` parent) apply a cropped scale.
+fn calib_to_picture_map(
+    product_name: &str,
+    d: &RawDewarp,
+    calib_dim: [u32; 2],
+    picture_dim: Option<(u32, u32)>,
+    cal_fx_mean: f64,
+    digital_focal_length: Option<f64>,
+    is_sbs_proxy: bool,
+) -> Affine2 {
+    let Some((w, h)) = picture_dim else {
+        return Affine2::IDENTITY;
+    };
+    if (w, h) == (calib_dim[0], calib_dim[1]) {
+        return Affine2::IDENTITY;
+    }
+    let is_osmo_360 = matches!(product_name, "Osmo 360" | "DJI Osmo360");
+    let usable_dfl = digital_focal_length.filter(|f| f.is_finite() && *f > 0.0);
+
+    if is_sbs_proxy {
+        if is_osmo_360
+            && w == h
+            && calib_dim == [3840, 3840]
+            && cal_fx_mean.is_finite()
+            && cal_fx_mean > 0.0
+            && let Some(dfl) = usable_dfl
+            && (0.70..=0.88).contains(&(dfl / cal_fx_mean))
+        {
+            return centered_scale(f64::from(w) / OSMO_360_6K_CROP_SPAN, d.width, d.height, w, h);
+        }
+        return Affine2::scale(f64::from(w) / d.width, f64::from(h) / d.height);
+    }
+
+    if is_osmo_360 {
+        if (w, h) == (3000, 3000)
+            && calib_dim == [3840, 3840]
+            && let Some(dfl) = usable_dfl
+            && (dfl / OSMO_360_DFL_TO_WIDTH - 3000.0).abs() < 30.0
+        {
+            return centered_scale(3000.0 / OSMO_360_6K_CROP_SPAN, d.width, d.height, w, h);
+        }
+        if let Some(dfl) = usable_dfl
+            && cal_fx_mean.is_finite()
+            && cal_fx_mean > 0.0
+            && dfl / OSMO_360_DFL_TO_WIDTH < 1.4 * f64::from(w)
+        {
+            let s = dfl / cal_fx_mean;
+            if s.is_finite() && s > 0.0 {
+                log::debug!(
+                    "DJI Osmo 360 ({w}x{h}): heuristic calib scale {s:.6} from dfl={dfl:.3} / cal_fx_mean={cal_fx_mean:.3}"
+                );
+                return centered_scale(s, d.width, d.height, w, h);
+            }
+        }
+    }
+
+    Affine2::scale(f64::from(w) / d.width, f64::from(h) / d.height)
 }
 
 /// The schema a product's `CAM meta` packets are written in.
@@ -283,11 +412,49 @@ pub(crate) use pano_pairs;
 /// A calibration slot pair, with each half present only if the camera filled it.
 pub(crate) type Pair = (Family, Option<RawDewarp>, Option<RawDewarp>);
 
+/// How the two lenses are laid out across the clip's moving video track(s).
+#[derive(Clone, Copy, Debug)]
+struct LensLayout {
+    slave_picture: Picture,
+    master_picture: Picture,
+    /// Coded `(width, height)` of one lens's picture region (whole track for
+    /// dual-track `.OSV`, one square half for single-track SBS `.LRF`).
+    lens_dim: Option<(u32, u32)>,
+    is_sbs_proxy: bool,
+}
+
+fn lens_layout(product_name: &str, video_tracks: &[(u32, u32)]) -> (LensLayout, Vec<RigPicture>) {
+    if let &[(w, h)] = video_tracks
+        && h > 0
+        && w == 2 * h
+    {
+        // Single-track side-by-side `.LRF` proxy (e.g. `2048×1024`): slave sits
+        // in the left half `[0, h)` and master in the right half `[h, 2h)`.
+        let layout = LensLayout {
+            slave_picture: Picture { input: 0, rect: Some(Rect { x: 0, y: 0, w: h, h }) },
+            master_picture: Picture { input: 0, rect: Some(Rect { x: h, y: 0, w: h, h }) },
+            lens_dim: Some((h, h)),
+            is_sbs_proxy: true,
+        };
+        return (layout, vec![RigPicture::VideoTrack(0)]);
+    }
+    let master_track = master_video_track(product_name);
+    let slave_track = 1 - master_track;
+    let layout = LensLayout {
+        slave_picture: Picture::whole(slave_track),
+        master_picture: Picture::whole(master_track),
+        lens_dim: video_tracks.first().copied(),
+        is_sbs_proxy: false,
+    };
+    (layout, vec![RigPicture::VideoTrack(0), RigPicture::VideoTrack(1)])
+}
+
 /// Build the rig from the calibration pairs the clip populated.
 ///
-/// `picture_dim` is the coded size of a video track; the calibration is
-/// expressed in its own space, which equals the track for every 360 body seen
-/// so far and is mapped onto the track when it does not.
+/// `video_tracks` holds the coded `(width, height)` of every moving video track
+/// in track order: two square tracks for `.OSV`, or one `2H × H` side-by-side
+/// track for `.LRF` proxies. `digital_focal_length` is `ClipMeta.6` when
+/// present (used only for verified Osmo 360 crop detection).
 ///
 /// The rig's own projection is the calibration the file states for the body
 /// as it was recorded: the housing slot the lens mode names when the file
@@ -298,11 +465,11 @@ pub(crate) fn camera_rig(
     product_name: &str,
     pairs: &[Pair],
     extri_lens_mode: i32,
-    picture_dim: Option<(u32, u32)>,
+    video_tracks: &[(u32, u32)],
+    digital_focal_length: Option<f64>,
     readout: Option<Readout>,
 ) -> Option<CameraRig> {
-    let master_track = master_video_track(product_name);
-    let slave_track = 1 - master_track;
+    let (layout, pictures) = lens_layout(product_name, video_tracks);
 
     // A slot the camera filled with something that is not a calibration is
     // passed over exactly as an unfilled one is: "populated but unreadable" is
@@ -311,7 +478,14 @@ pub(crate) fn camera_rig(
     let readable: Vec<(Family, Projection)> = pairs
         .iter()
         .filter_map(|(family, s, m)| {
-            let projection = rig_projection(s.as_ref()?, slave_track, m.as_ref()?, master_track, picture_dim, readout)?;
+            let projection = rig_projection(
+                product_name,
+                s.as_ref()?,
+                m.as_ref()?,
+                layout,
+                digital_focal_length,
+                readout,
+            )?;
             Some((*family, projection))
         })
         .collect();
@@ -334,31 +508,49 @@ pub(crate) fn camera_rig(
         brand: "DJI".into(),
         model: product_name.to_owned(),
         projection,
-        // Index 0 is the first video track, index 1 the second; which lens each
-        // holds is `Lens::picture`, set by the product-keyed binding above.
-        pictures: vec![RigPicture::VideoTrack(0), RigPicture::VideoTrack(1)],
+        pictures,
         variants,
         projection_kind: Some(family.variant_kind()),
         audio_source: None,
         siblings: Vec::new(),
-        vendor: crate::rig::VendorFacts::None,
+        vendor: crate::rig::VendorFacts::Dji(crate::rig::DjiFacts { extri_lens_mode }),
     })
 }
 
 /// The two lenses in the vendor's own order — slave first, as the slot
-/// numbering has them — each bound to the track it was recorded to.
+/// numbering has them — each bound to the picture (or sub-rect) it was
+/// recorded to.
 fn rig_projection(
+    product_name: &str,
     slave: &RawDewarp,
-    slave_track: u32,
     master: &RawDewarp,
-    master_track: u32,
-    picture_dim: Option<(u32, u32)>,
+    layout: LensLayout,
+    digital_focal_length: Option<f64>,
     readout: Option<Readout>,
 ) -> Option<Projection> {
+    let cal_fx_mean = 0.5 * (slave.fx + master.fx);
     let projection = Projection::new(ProjectionKind::Rig {
         cameras: vec![
-            lens(slave, slave_track, picture_dim, readout)?,
-            lens(master, master_track, picture_dim, readout)?,
+            lens_with_options(
+                product_name,
+                slave,
+                layout.slave_picture,
+                layout.lens_dim,
+                cal_fx_mean,
+                digital_focal_length,
+                layout.is_sbs_proxy,
+                readout,
+            )?,
+            lens_with_options(
+                product_name,
+                master,
+                layout.master_picture,
+                layout.lens_dim,
+                cal_fx_mean,
+                digital_focal_length,
+                layout.is_sbs_proxy,
+                readout,
+            )?,
         ],
         blend: BlendMode::Feather,
         convergence_m: None,
@@ -386,10 +578,25 @@ fn rig_projection(
 /// the rig, which is the point of dropping it. A rig built on a calibration
 /// that is not one renders a wrong image and says nothing, where no rig at all
 /// leaves the host to say so.
+#[allow(dead_code)]
 pub(crate) fn lens(
     d: &RawDewarp,
     video_track: u32,
     picture_dim: Option<(u32, u32)>,
+    readout: Option<Readout>,
+) -> Option<Lens> {
+    lens_with_options("", d, Picture::whole(video_track), picture_dim, d.fx, None, false, readout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lens_with_options(
+    product_name: &str,
+    d: &RawDewarp,
+    picture: Picture,
+    picture_dim: Option<(u32, u32)>,
+    cal_fx_mean: f64,
+    digital_focal_length: Option<f64>,
+    is_sbs_proxy: bool,
     readout: Option<Readout>,
 ) -> Option<Lens> {
     let (k, p) = model_coefficients(d);
@@ -397,23 +604,32 @@ pub(crate) fn lens(
     let calib_dim = match checked_calib_dim(d, &k, &p, picture_dim) {
         Ok(dim) => dim,
         Err(quantity) => {
-            log::warn!("Dropping the calibration for video track {video_track}: its {quantity} is not a usable value.");
+            log::warn!(
+                "Dropping the calibration for video track {}: its {quantity} is not a usable value.",
+                picture.input
+            );
             return None;
         }
     };
-    let Some(validity) = validity_rad(d, &k) else {
-        log::warn!("Dropping the calibration for video track {video_track}: its radius never reaches the frame's edge.");
+    let calib_to_picture = calib_to_picture_map(
+        product_name,
+        d,
+        calib_dim,
+        picture_dim,
+        cal_fx_mean,
+        digital_focal_length,
+        is_sbs_proxy,
+    );
+    let Some(validity) = validity_rad(d, &k, calib_to_picture, picture_dim) else {
+        log::warn!(
+            "Dropping the calibration for video track {}: its radius never reaches the frame's edge.",
+            picture.input
+        );
         return None;
-    };
-    let calib_to_picture = match picture_dim {
-        Some((w, h)) if (w, h) != (calib_dim[0], calib_dim[1]) => {
-            Affine2::scale(f64::from(w) / d.width, f64::from(h) / d.height)
-        }
-        _ => Affine2::IDENTITY,
     };
 
     Some(Lens {
-        picture: Picture::whole(video_track),
+        picture,
         intrinsics: Intrinsics {
             model: LensModel::ThetaPoly { k, p },
             calib_dim,
@@ -722,3 +938,7 @@ fn occlusion_mask(d: &RawDewarp) -> Option<MaskPoly> {
     }
     Some(MaskPoly { polarity: MaskPolarity::Exclude, points })
 }
+
+#[cfg(test)]
+#[path = "rig_tests.rs"]
+mod tests;

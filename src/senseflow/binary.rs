@@ -4,8 +4,9 @@ use crate::tags_impl::*;
 use crate::*;
 use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut stream = std::io::BufReader::new(stream);
 
     let mut gyro = Vec::new();
@@ -20,8 +21,9 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     stream.read_exact(&mut buf[0..512])?;
     let mut d = std::io::Cursor::new(&buf);
 
-    let brand = unsafe { std::str::from_utf8_unchecked(&buf[0..12]) };
-    let version = unsafe { std::str::from_utf8_unchecked(&buf[12..16]) };
+    // Only named, so a damaged name is no reason to refuse the readings
+    let brand = String::from_utf8_lossy(&buf[0..12]);
+    let version = String::from_utf8_lossy(&buf[12..16]);
     let _product_id = &buf[16..36];
     let _product_sn = &buf[36..52];
 
@@ -97,6 +99,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     let mut sensor_valid = [0u8; 8];
 
     while let Ok(tag) = stream.read_u16::<BigEndian>() {
+        util::check_cancelled(cancel_flag)?;
         if tag == 0xaa55 {
             let mut data_valid = stream.read_u8()?;
             let mut data_length = 0;
@@ -184,12 +187,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     util::insert_tag(&mut map, tag!(parsed GroupId::Quaternion,   TagId::Data, "Quaternion data",   Vec_TimeQuaternion_f64,  |v| format!("{:?}", v), quat, vec![]), &options);
     util::insert_tag(&mut map, tag!(parsed GroupId::Default, TagId::Metadata, "Metadata", Json, |v| serde_json::to_string(v).unwrap(), metadata, vec![]), &options);
 
-    Ok(vec![SampleInfo {
-        timestamp_ms: first_timestamp as f64,
-        duration_ms: (last_timestamp - first_timestamp) as f64,
-        tag_map: Some(map),
-        ..Default::default()
-    }])
+    Ok(vec![util::log_sample(first_timestamp, last_timestamp.max(first_timestamp), map)])
 }
 
 fn checksum<T: Read + Seek>(stream: &mut T, item_size: u64) -> Result<Cursor<Vec<u8>>> {

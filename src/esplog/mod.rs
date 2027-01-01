@@ -3,7 +3,7 @@
 use std::io::*;
 use std::str::from_utf8;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::AtomicBool,
     Arc,
 };
 
@@ -72,9 +72,7 @@ impl EspLog {
         let mut orientation = "xyz".to_string();
         let mut res = || {
             while let Ok(byte) = stream.read_u8() {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    break;
-                }
+                crate::util::check_cancelled(&cancel_flag)?;
                 match byte {
                     0x01 => {
                         // gyro setup
@@ -215,11 +213,6 @@ impl EspLog {
             &options
         );
 
-        Ok(vec![SampleInfo {
-            timestamp_ms: first_ts,
-            duration_ms: last_ts - first_ts,
-            tag_map: Some(map),
-            ..Default::default()
-        }])
+        Ok(vec![util::log_sample(first_ts, last_ts, map)])
     }
 }

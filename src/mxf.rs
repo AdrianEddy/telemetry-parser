@@ -4,7 +4,7 @@
 //! Walking the KLVs of an MXF file (SMPTE ST 336, ST 377-1), for the parsers of formats in MXF
 
 use std::io::*;
-use std::sync::atomic::{ AtomicBool, Ordering };
+use std::sync::atomic::AtomicBool;
 use byteorder::ReadBytesExt;
 
 use crate::util;
@@ -25,11 +25,12 @@ pub(crate) fn same_ul(a: &[u8], b: &[u8]) -> bool {
 /// From the stream's position, the next KLV that lies before `end`: its key and the length of its value, with the stream
 /// at the value. Bytes that don't start a key, and a key whose length can't be one (a BER length of more than 8 bytes,
 /// which SMPTE 379M §5.3.4 and FFmpeg's demuxer don't allow, or one running past `end`, which can't be stepped over) are
-/// passed by the next key ([`next_key`]). `None` at `end`, at the end of the stream or when cancelled
+/// passed by the next key ([`next_key`]). `None` at `end` or at the end of the stream, an error when cancelled
 pub(crate) fn next_klv<R: Read + Seek>(stream: &mut BufReader<R>, end: u64, cancel: &AtomicBool, progress: &impl Fn(u64)) -> Result<Option<([u8; 16], u64)>> {
     let mut id = [0u8; 16];
     loop {
-        if cancel.load(Ordering::Relaxed) || end.saturating_sub(stream.stream_position()?) < 17 || stream.read_exact(&mut id).is_err() {
+        util::check_cancelled(cancel)?;
+        if end.saturating_sub(stream.stream_position()?) < 17 || stream.read_exact(&mut id).is_err() {
             return Ok(None);
         }
         if id[..4] != KEY_START.to_be_bytes() {
@@ -54,11 +55,12 @@ pub(crate) fn next_klv<R: Read + Seek>(stream: &mut BufReader<R>, end: u64, canc
 }
 
 /// From the stream's position, on to the next bytes that start a key (`06.0e.2b.34`, as FFmpeg's demuxer finds one),
-/// `end`, or the end of the stream, unless cancelled: every byte is read once
+/// `end`, or the end of the stream: every byte is read once. An error when cancelled
 pub(crate) fn next_key<R: Read + Seek>(stream: &mut BufReader<R>, end: u64, cancel: &AtomicBool, progress: &impl Fn(u64)) -> Result<()> {
     let mut position = stream.stream_position()?;
     let mut last = 0u32;
-    while position < end && !cancel.load(Ordering::Relaxed) {
+    while position < end {
+        util::check_cancelled(cancel)?;
         let buffer = stream.fill_buf()?;
         if buffer.is_empty() { break; }
         let buffer = &buffer[..buffer.len().min(usize::try_from(end - position).unwrap_or(usize::MAX))];

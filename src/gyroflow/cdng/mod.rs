@@ -28,7 +28,7 @@ mod lensfit;
 
 use std::collections::BTreeMap;
 use std::io::*;
-use std::sync::atomic::{ AtomicBool, Ordering::Relaxed };
+use std::sync::atomic::AtomicBool;
 use memchr::memmem;
 use prost::Message;
 
@@ -274,7 +274,7 @@ pub fn read_sequence<T: Read + Seek, F: Fn(f64)>(stream: &mut T, size: u64, path
     let mut sigma_fp: Vec<fsg2::Frame> = Vec::new();
     let mut raw = BTreeMap::new();
     for (position, frame_path) in paths.iter().enumerate() {
-        if cancel_flag.load(Relaxed) { break; }
+        crate::util::check_cancelled(cancel_flag)?;
         let file = if position == 0 {
             read_frame(stream, size)?
         } else {
@@ -485,16 +485,17 @@ mod tests {
         }
     }
 
-    fn parse(path: &str) -> crate::Input {
-        let mut file = std::fs::File::open(path).unwrap();
-        let size = file.metadata().unwrap().len();
-        crate::Input::from_stream(&mut file, size, path, |_| (), std::sync::Arc::new(AtomicBool::new(false))).unwrap()
+    fn try_parse(path: &str) -> Result<crate::Input> {
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        crate::Input::from_stream(&mut file, size, path, |_| (), std::sync::Arc::new(AtomicBool::new(false)))
     }
+    fn parse(path: &str) -> crate::Input { try_parse(path).unwrap() }
 
     /// The samples of an IMU group over all the frames
     fn count(input: &crate::Input, group: crate::tags_impl::GroupId) -> usize {
         use crate::tags_impl::*;
-        input.samples.as_ref().unwrap().iter().filter_map(|x| x.tag_map.as_ref()?.get(&group)?.get_t(TagId::Data) as Option<&Vec<TimeVector3<f64>>>).map(|x| x.len()).sum()
+        input.samples.iter().filter_map(|x| x.tag_map.as_ref()?.get(&group)?.get_t(TagId::Data) as Option<&Vec<TimeVector3<f64>>>).map(|x| x.len()).sum()
     }
 
     #[test]
@@ -510,7 +511,7 @@ mod tests {
 
         let input = parse(&folder.frame(1));
         assert_eq!((input.parser_name(), input.camera_type().as_str(), input.camera_model().map(|x| x.as_str())), ("GyroflowProtobuf", "SIGMA", Some("fp")));
-        let samples = input.samples.as_ref().unwrap();
+        let samples = &input.samples;
         assert_eq!(samples.iter().map(|x| x.sample_index).collect::<Vec<_>>(), [0, 1, 2, 3]);
         assert_eq!(count(&input, GroupId::Gyroscope), 400);
         assert_eq!(count(&input, GroupId::Accelerometer), 400);
@@ -532,7 +533,7 @@ mod tests {
 
         // Picked in the middle: that frame on, timed by its own Vd
         let from_third = parse(&folder.frame(3));
-        assert_eq!(from_third.samples.as_ref().unwrap().len(), 2);
+        assert_eq!(from_third.samples.len(), 2);
         assert_eq!(count(&from_third, GroupId::Gyroscope), 200);
     }
 
@@ -565,10 +566,10 @@ mod tests {
             std::fs::write(folder.frame(n), frame).unwrap();
         }
         let whole = parse(&folder.frame(1));
-        assert_eq!((whole.camera_type().as_str(), whole.samples.as_ref().unwrap().len()), ("Maker", 3));
+        assert_eq!((whole.camera_type().as_str(), whole.samples.len()), ("Maker", 3));
         let later = parse(&folder.frame(2));
-        assert_eq!((later.camera_type().as_str(), later.samples.as_ref().unwrap().len()), ("Maker", 2));
-        assert_eq!(later.samples.as_ref().unwrap().iter().map(|x| x.sample_index).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!((later.camera_type().as_str(), later.samples.len()), ("Maker", 2));
+        assert_eq!(later.samples.iter().map(|x| x.sample_index).collect::<Vec<_>>(), [0, 1]);
     }
 
     #[test]
@@ -597,7 +598,7 @@ mod tests {
             std::fs::write(folder.frame(n), dng(vec![(PROTOBUF_TAG, 7, data.len() as u32, data)], vec![])).unwrap();
         }
         let input = parse(&folder.frame(1));
-        let samples = input.samples.as_ref().unwrap();
+        let samples = &input.samples;
         assert_eq!(samples.iter().map(|x| x.sample_index).collect::<Vec<_>>(), [0, 1, 3]);
         // Each with its own frame's raw metadata
         for x in samples {
@@ -606,7 +607,7 @@ mod tests {
         }
         // The frame picked has to decode
         std::fs::write(folder.frame(5), dng(vec![(PROTOBUF_TAG, 7, broken.len() as u32, broken)], vec![])).unwrap();
-        assert!(parse(&folder.frame(5)).samples.is_none());
+        assert_eq!(try_parse(&folder.frame(5)).err().unwrap().kind(), ErrorKind::InvalidData);
     }
 
     #[test]
@@ -644,7 +645,7 @@ mod tests {
             let size = file.metadata().unwrap().len();
             let started = std::time::Instant::now();
             let input = crate::Input::from_stream(&mut file, size, path, |_| (), std::sync::Arc::new(AtomicBool::new(false))).unwrap();
-            let samples = input.samples.as_ref().unwrap();
+            let samples = &input.samples;
             println!("{label}: {} {} {:?}, {} samples in {:.2} s, readout {:?} ms", input.parser_name(), input.camera_type(), input.camera_model(), samples.len(), started.elapsed().as_secs_f64(), input.frame_readout_time());
             assert_eq!(input.parser_name(), "GyroflowProtobuf");
             assert!(input.has_accurate_timestamps());

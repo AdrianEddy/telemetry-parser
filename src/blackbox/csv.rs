@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::rc::*;
 use std::io::*;
-use std::sync::{ Arc, atomic::AtomicBool, atomic::Ordering::Relaxed };
+use std::sync::{ Arc, atomic::AtomicBool };
 
 use crate::tags_impl::*;
 use crate::*;
@@ -16,14 +16,14 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
 
     let mut headers = None;
 
-    let mut csv = csv::ReaderBuilder::new()
+    let csv = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(stream);
-    for row in csv.records() {
-        if cancel_flag.load(Relaxed) { break; }
-
+    let mut has_readings = false;
+    let mut rows = util::Rows::new(csv, &cancel_flag);
+    while let Some(row) = rows.next() {
         let row = row?;
         if row.len() == 2 {
             metadata.insert(row[0].to_owned(), row[1].to_owned());
@@ -35,7 +35,17 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
             continue;
         }
         if let Some(ref h) = headers {
-            let time = row[1].parse::<i64>().unwrap() as f64 / 1000000.0;
+            let Some(time) = row.get(1).and_then(|time| time.parse::<i64>().ok()).filter(|_| row.len() >= h.columns.len()) else {
+                rows.leave_out();
+                continue;
+            };
+            let is_motion = |col: &super::HeaderTagDesc| matches!(col.desc.borrow().group, GroupId::Gyroscope | GroupId::Accelerometer);
+            if h.columns.iter().zip(row.iter()).any(|(col, value)| is_motion(col) && value.parse::<f64>().is_err()) {
+                rows.leave_out();
+                continue;
+            }
+            let time = time as f64 / 1000000.0;
+            has_readings = true;
             for (col, value) in h.columns.iter().zip(row.iter()) {
                 let mut desc = col.desc.as_ref().borrow_mut();
                 if let Ok(f) = value.parse::<f64>() {
@@ -50,12 +60,13 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, _size: u64, _progress_c
             }
         }
     }
+    rows.finish(has_readings)?;
 
     let mut map = GroupedTagMap::new();
 
     // Remove from `metadata` because we will have it in the Scale tag
-    let accl_scale = metadata.remove("acc_1G")    .unwrap_or("1.0".to_owned()).parse::<f64>().unwrap();
-    let gyro_scale = metadata.remove("gyro_scale").unwrap_or("1.0".to_owned()).parse::<f64>().unwrap();
+    let accl_scale = util::header_number(&mut metadata, "acc_1G", 1.0)?;
+    let gyro_scale = util::header_number(&mut metadata, "gyro_scale", 1.0)?;
 
     util::insert_tag(&mut map,
         tag!(parsed GroupId::Default, TagId::Metadata, "Extra metadata", Json, |v| format!("{:?}", v), serde_json::to_value(metadata).map_err(|_| Error::new(ErrorKind::Other, "Serialize error"))?, vec![]),

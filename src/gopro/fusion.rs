@@ -111,7 +111,7 @@ pub(crate) fn camera_rig(
     let geometry = udta::device(devices, "Geometry Calibrations")?;
     let front_tags = udta::device(devices, "Front Lens")?;
     let back_tags = udta::device(devices, "Back Lens")?;
-    let Some((role, sibling)) = path.and_then(file_role) else {
+    let Some((role, sibling)) = path.and_then(role_of_path) else {
         log::warn!("A GoPro clip carries a Fusion lens pair, but its name does not say which half it is.");
         return None;
     };
@@ -308,31 +308,50 @@ fn lens(
     })
 }
 
-/// Which half this file is, and where the other one is.
+/// [`file_role`] of the file at `path`.
+fn role_of_path(path: &Path) -> Option<(Role, SiblingHint)> {
+    file_role(path.parent().and_then(Path::file_name).and_then(|d| d.to_str()), path.file_name()?.to_str()?)
+}
+
+/// The other half of a pair by the names alone, before either file is read: only a video counts, as the camera writes a
+/// `.THM` and an `.LRV` of the same number beside it.
+pub(crate) fn partner_by_name(folder: Option<&str>, name: &str) -> Option<SiblingHint> {
+    let is_video = matches!(crate::filesystem::get_extension(name).as_str(), "mp4" | "mov" | "m4v");
+    is_video.then(|| file_role(folder, name))?.map(|(_, sibling)| sibling)
+}
+
+/// Which half the file `name` in the folder `folder` is, and where the other one is.
 ///
 /// The camera writes the pair into two folders whose names differ only in
 /// `GFRNT` / `GBACK` (`.../103GFRNT/GPFR4425.MP4` beside
 /// `.../103GBACK/GPBK4425.MP4`), so the directory is stated relative to this
 /// one. A file that has been moved out of that layout still gets a hint — for
 /// the same directory — because the name alone is enough to look for.
-fn file_role(path: &Path) -> Option<(Role, SiblingHint)> {
-    let name = path.file_name()?.to_str()?;
-    // `GPFR####` / `GPBK####`, then whatever extension the file has — the
-    // camera's own naming, and the four digits are what tells it from a plain
-    // `GOPR`/`GX` clip that happens to start with the same letters.
-    if !name.get(4..8)?.bytes().all(|b| b.is_ascii_digit()) {
+fn file_role(folder: Option<&str>, name: &str) -> Option<(Role, SiblingHint)> {
+    // `GPFR####` / `GPBK####`, and for the recording's further chapters `GF` / `GB`
+    // with the chapter's two digits before the recording's four: `GPFR0002` goes on
+    // in `GF010002` (GoPro's file naming convention). Then whatever extension the
+    // file has. The digits tell them from a `GOPR` / `GX` clip and from any other
+    // name that starts with the same letters.
+    let (front, back, number) = match &name.get(..2)?.to_ascii_uppercase()[..] {
+        "GP" => ("GPFR", "GPBK", name.get(4..8)?),
+        _ => ("GF", "GB", name.get(2..8)?),
+    };
+    // A longer number is another program's, a date's: `GB20240101.mp4`
+    let is_digit = |b: u8| b.is_ascii_digit();
+    if !number.bytes().all(is_digit) || name.as_bytes().get(8).copied().is_some_and(is_digit) {
         return None;
     }
-    let (role, other_role, mine, theirs) = match &name.get(..4)?.to_ascii_uppercase()[..] {
-        "GPFR" => (Role::Front, SiblingRole::Back, "GFRNT", "GBACK"),
-        "GPBK" => (Role::Back, SiblingRole::Front, "GBACK", "GFRNT"),
-        _ => return None,
+    let starts = |prefix: &str| name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+    let (role, other_role, prefix, other, mine, theirs) = if starts(front) {
+        (Role::Front, SiblingRole::Back, front, back, "GFRNT", "GBACK")
+    } else if starts(back) {
+        (Role::Back, SiblingRole::Front, back, front, "GBACK", "GFRNT")
+    } else {
+        return None;
     };
-    let file_name = format!("{}{}", if role == Role::Front { "GPBK" } else { "GPFR" }, name.get(4..)?);
-    let directory = path
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|d| d.to_str())
+    let file_name = format!("{other}{}", &name[prefix.len()..]);
+    let directory = folder
         .and_then(|d| d.strip_suffix(mine))
         .map_or(SiblingDir::Same, |head| SiblingDir::Relative(format!("../{head}{theirs}")));
     Some((role, SiblingHint { role: other_role, directory, file_name }))

@@ -2,6 +2,7 @@
 // Copyright © 2021 Gro2mi
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
@@ -11,7 +12,7 @@ pub fn detect(buffer: &[u8]) -> bool {
     memmem::find(buffer, b"Timestamp,Milliseconds,X,Y,Z").is_some()
 }
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut gyro = Vec::new();
     let mut accl = Vec::new();
     let mut magn = Vec::new();
@@ -25,15 +26,16 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
         .from_reader(stream);
 
     let h = csv.headers()?.clone();
-    for row in csv.records() {
+    let mut rows = util::Rows::new(csv, cancel_flag);
+    while let Some(row) = rows.next() {
         let row = row?;
         let map = util::create_csv_map_hdr(&row, &h);
 
-        let mut ts = map.get("Milliseconds").unwrap_or(&"0.0").parse::<f64>().unwrap_or(0.0); // seconds since UNIX epoch
+        let Some(mut ts) = map.get("Milliseconds").and_then(|x| x.parse::<f64>().ok()) else { rows.leave_out(); continue; }; // seconds since UNIX epoch
         if first_timestamp == 0.0 {
             first_timestamp = ts;
         }
-        last_timestamp = ts;
+        let (time, readings_before) = (ts, accl.len() + gyro.len() + magn.len());
         ts -= first_timestamp;
         ts *= 1.0e-3; // milliseconds to seconds
 
@@ -64,7 +66,10 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
                 z: map.get("MagneticFieldZ")?.parse::<f64>().ok()?
             });
         });
+        if accl.len() + gyro.len() + magn.len() == readings_before { rows.leave_out(); continue; }
+        last_timestamp = time;
     }
+    rows.finish(!gyro.is_empty() || !accl.is_empty() || !magn.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 
@@ -81,7 +86,5 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     util::insert_tag(&mut map, tag!(parsed GroupId::Magnetometer,  TagId::Data, "Magnetometer data", Vec_TimeVector3_f64, |v| format!("{:?}", v), magn, vec![]), &options);
     util::insert_tag(&mut map, tag!(parsed GroupId::Magnetometer,  TagId::Unit, "Magnetometer unit", String, |v| v.to_string(), "μT".into(), Vec::new()), &options);
 
-    Ok(vec![
-        SampleInfo { timestamp_ms: first_timestamp as f64, duration_ms: (last_timestamp - first_timestamp) as f64, tag_map: Some(map), ..Default::default() }
-    ])
+    Ok(vec![util::log_sample(first_timestamp / 1000.0, last_timestamp / 1000.0, map)])
 }

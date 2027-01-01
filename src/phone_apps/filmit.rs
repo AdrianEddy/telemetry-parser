@@ -68,6 +68,7 @@ pub fn parse<T: Read + Seek, F: Fn(f64)>(stream: &mut T, size: u64, progress_cb:
                 }
             });
         }
+        ControlFlow::Continue(())
     }, cancel_flag)?;
 
     let imu_orientation = "XYZ";

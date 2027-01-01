@@ -90,7 +90,7 @@ impl KanDao {
 
         let mut buf = vec![0u8; 17];
         while (size as i64 - stream.stream_position()? as i64) >= 17 {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
             if size > 0 {
                 progress_cb(stream.stream_position()? as f64 / size as f64);
             }

@@ -80,7 +80,6 @@ impl Sony {
             mxf::parse(stream, size, progress_cb, cancel_flag, None, &options, Self::parse_metadata)?
         } else {
             let mut samples = Vec::new();
-            let cancel_flag2 = cancel_flag.clone();
             util::get_metadata_track_samples(stream, size, true, |mut info: SampleInfo, data: &[u8], file_position: u64, _video_md: Option<&VideoMetadata>| {
                 if size > 0 {
                     progress_cb(file_position as f64 / size as f64);
@@ -90,11 +89,10 @@ impl Sony {
                     if Self::parse_metadata(&data[0x1C..], &options, &mut map).is_ok() {
                         info.tag_map = Some(map);
                         samples.push(info);
-                        if options.probe_only {
-                            cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
+                        return util::enough_when(options.probe_only);
                     }
                 }
+                ControlFlow::Continue(())
             }, cancel_flag)?;
             if let Some(profile) = lens_profile::read(stream, size) {
                 if let Some(map) = samples.first_mut().and_then(|x| x.tag_map.as_mut()) {

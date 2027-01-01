@@ -2,12 +2,13 @@
 // Copyright © 2021 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
 use byteorder::{ReadBytesExt, BigEndian, LittleEndian};
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut stream = std::io::BufReader::new(stream);
 
     let mut gyro = Vec::new();
@@ -23,6 +24,7 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     let mut last_timestamp = -default_step;
     let mut first_timestamp = 0.0;
     while let Ok(tag) = stream.read_u16::<BigEndian>() {
+        util::check_cancelled(cancel_flag)?;
         match tag {
             0x5550 => { // Time Output
                 if let Ok(mut d) = checksum(tag, &mut stream, 8) {
@@ -134,7 +136,8 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     util::insert_tag(&mut map, tag!(parsed GroupId::Quaternion,   TagId::Data, "Quaternion data",   Vec_TimeQuaternion_f64,  |v| format!("{:?}", v), quat, vec![]), &options);
 
     Ok(vec![
-        SampleInfo { timestamp_ms: first_timestamp as f64, duration_ms: last_timestamp as f64, tag_map: Some(map), ..Default::default() }
+        // The last time is counted from the first
+        util::log_sample(first_timestamp, first_timestamp + last_timestamp, map)
     ])
 }
 
@@ -178,7 +181,7 @@ mod tests {
         let size = log.len() as u64;
         let input = crate::Input::from_stream(&mut Cursor::new(log), size, "log.bin", |_| (), Default::default()).unwrap();
         assert_eq!(input.camera_type(), "WitMotion");
-        input.samples.unwrap().remove(0).tag_map.unwrap()
+        input.samples[0].tag_map.clone().unwrap()
     }
 
     fn gyro(map: &GroupedTagMap) -> Vec<(i64, f64)> {

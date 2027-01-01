@@ -37,9 +37,7 @@ impl Parser {
     #[pyo3(signature = (human_readable=None))]
     fn telemetry<'py>(&self, py: Python<'py>, human_readable: Option<bool>) -> PyResult<Bound<'py, PyAny>> {
         let input = self.input.lock_py_attached(py).unwrap();
-        if input.samples.is_none() { return Err(pyo3::exceptions::PyValueError::new_err("No metadata")); }
-
-        let samples = input.samples.as_ref().unwrap();
+        let samples = &input.samples;
         let mut output = Vec::with_capacity(samples.len());
 
         for info in samples {
@@ -69,8 +67,6 @@ impl Parser {
     #[pyo3(signature = (orientation=None))]
     fn normalized_imu<'py>(&self, py: Python<'py>, orientation: Option<String>) -> PyResult<Bound<'py, PyAny>> {
         let input = self.input.lock_py_attached(py).unwrap();
-        if input.samples.is_none() { return Err(pyo3::exceptions::PyValueError::new_err("No metadata")); }
-
         let imu_data = util::normalized_imu(&input, orientation)?;
 
         Ok(pythonize(py, &imu_data)?)

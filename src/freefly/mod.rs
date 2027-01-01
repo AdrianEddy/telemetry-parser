@@ -61,7 +61,6 @@ impl Freefly {
             (table, of_segment)
         });
 
-        let cancel_flag2 = cancel_flag.clone();
         util::get_metadata_track_samples(stream, size, true, |mut info: SampleInfo, data: &[u8], file_position: u64, video_md: Option<&VideoMetadata>| {
             if size > 0 {
                 progress_cb(file_position as f64 / size as f64);
@@ -70,7 +69,7 @@ impl Freefly {
                 video_fps = video_md.map(|x| x.fps).filter(|fps| *fps > 0.0);
             }
 
-            if data.len() < 16 { return; }
+            if data.len() < 16 { return ControlFlow::Continue(()); }
 
             let offset = memmem::find(data, b"TYPE").unwrap_or(8);
 
@@ -165,11 +164,9 @@ impl Freefly {
 
                 info.tag_map = Some(map);
                 samples.push(info);
-
-                if options.probe_only {
-                    cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                return util::enough_when(options.probe_only);
             }
+            ControlFlow::Continue(())
         }, cancel_flag)?;
 
         // The rate the sensor captured the frames at, which a high-speed recording plays at the video's rate: the rate of

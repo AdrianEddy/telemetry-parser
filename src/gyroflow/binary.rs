@@ -90,6 +90,11 @@ pub struct GyroflowProtobuf {
 
     // A stabilizer sample too far from its frame's start was left out (logged once).
     warned_far_stabilizer_sample: bool,
+    // Lens breathing diagnostics (each logged once per stream).
+    warned_far_breathing_sample: bool,
+    warned_untimed_breathing_samples: bool,
+    warned_invalid_breathing_scale: bool,
+    warned_orphaned_in_camera_breathing: bool,
 }
 
 /// Frame rate of the encoded file — the cadence `SampleInfo::timestamp_ms` runs
@@ -485,7 +490,6 @@ impl GyroflowProtobuf {
         // timing known
         let mut untimed = Vec::new();
 
-        let cancel_flag2 = cancel_flag.clone();
         let ctx = util::get_metadata_track_samples(stream, size, true, |info: SampleInfo, data: &[u8], file_position: u64, video_md: Option<&VideoMetadata>| {
             if size > 0 {
                 progress_cb(file_position as f64 / size as f64);
@@ -500,7 +504,7 @@ impl GyroflowProtobuf {
                     Err(e) => {
                         log::error!("Failed to parse legacy protobuf: {e:?}");
                         log::error!("Data: {}", pretty_hex::pretty_hex(&data));
-                        return;
+                        return ControlFlow::Continue(());
                     }
                 }
             } else {
@@ -515,7 +519,7 @@ impl GyroflowProtobuf {
                             Err(_) => {
                                 log::error!("Failed to parse protobuf: {e:?}");
                                 log::error!("Data: {}", pretty_hex::pretty_hex(&data));
-                                return;
+                                return ControlFlow::Continue(());
                             }
                         }
                     }
@@ -530,7 +534,7 @@ impl GyroflowProtobuf {
 
             let Some(frame) = parsed.frame else {
                 pending = Some((info, tag_map));
-                return;
+                return ControlFlow::Continue(());
             };
 
             // The sample is numbered by the frame it describes, like the JSONL reader below numbers it. A message's
@@ -544,9 +548,7 @@ impl GyroflowProtobuf {
                 None => untimed.push((info, frame, tag_map)),
             }
 
-            if options.probe_only {
-                cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            util::enough_when(options.probe_only)
         }, cancel_flag)?;
 
         if !untimed.is_empty() {
@@ -611,7 +613,7 @@ impl GyroflowProtobuf {
     fn parse_jsonl<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         stream.seek(SeekFrom::Start(0))?;
 
-        let samples = self.parse_messages(proto_json::MessageReader::new(BufReader::with_capacity(256 * 1024, stream)), progress_cb, cancel_flag, options);
+        let samples = self.parse_messages(proto_json::MessageReader::new(BufReader::with_capacity(256 * 1024, stream)), progress_cb, cancel_flag, options)?;
         if samples.is_empty() {
             log::error!("No Gyroflow protobuf frames in the JSONL stream. The file must hold one complete JSON message per line — pretty-printed JSON spanning multiple lines is not JSONL.");
         }
@@ -623,7 +625,7 @@ impl GyroflowProtobuf {
     /// and, for the SIGMA fp, its gyro record) under `FrameMetadata`.
     fn parse_dng_sequence<T: Read + Seek, F: Fn(f64)>(&mut self, path: &str, stream: &mut T, size: u64, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         let (messages, mut raw) = super::cdng::read_sequence(stream, size, path, |p| progress_cb(p * 0.5), &cancel_flag, options.probe_only)?;
-        let mut samples = self.parse_messages(messages, |p| progress_cb(0.5 + p * 0.5), cancel_flag, options.clone());
+        let mut samples = self.parse_messages(messages, |p| progress_cb(0.5 + p * 0.5), cancel_flag, options.clone())?;
         let frame = self.clip().map(|c| (c.frame_width, c.frame_height));
         // The samples are numbered by the frame they describe, which is the frame's position in the sequence
         for sample in &mut samples {
@@ -650,7 +652,7 @@ impl GyroflowProtobuf {
     /// the decoded `Main` — header, per-frame tags, lens profile — is the
     /// shared code path; only the source of the messages and of `SampleInfo`
     /// differs.
-    fn parse_messages<I: IntoIterator<Item = gyroflow_proto::Main>, F: Fn(f64)>(&mut self, messages: I, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Vec<SampleInfo> {
+    fn parse_messages<I: IntoIterator<Item = gyroflow_proto::Main>, F: Fn(f64)>(&mut self, messages: I, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         let mut samples = Vec::new();
         // A message that carries only the header — the natural first line of the
         // stream — has no frame to hang its tags on, so they ride along on the
@@ -660,7 +662,7 @@ impl GyroflowProtobuf {
         let mut frame_index: Option<FrameIndex> = None;
 
         for parsed in messages {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
 
             let mut tag_map = pending_tag_map.take().unwrap_or_default();
 
@@ -729,7 +731,7 @@ impl GyroflowProtobuf {
             }
         }
 
-        samples
+        Ok(samples)
     }
 
     /// Emits the lens profile once per clip: the header's `lens_profile` field
@@ -1038,6 +1040,75 @@ impl GyroflowProtobuf {
             if !coeffs.is_empty() {
                 insert_tag(tag_map, tag!(parsed GroupId::Lens, TagId::DistortionCoefficients, "Distortion coefficients", Vec_f64, |v| format!("{:?}", v), coeffs, vec![]), options);
             }
+        }
+
+        // ---- Lens breathing (optical focus breathing & in-camera compensation) ----
+        // Single valid entry → uniform per-frame TagId::FocusBreathingScale (f32),
+        // even when sample_timestamp_us is set (avoids synthesizing intra-frame
+        // breathing from ordinary per-frame measurements).
+        // Multiple valid timed entries → TagId::FocusBreathingSamples
+        // (Vec_TimeScalar_f64, frame-relative µs from frame_start_gyro_us, matching
+        // IBIS/OIS timing) for per-row exposure-window integration downstream.
+        // Orphaned in_camera_breathing_scale without valid optical breathing is ignored.
+        const MAX_BREATHING_SAMPLE_OFFSET_US: f64 = 10_000_000.0;
+        let mut invalid_breathing = 0usize;
+        let valid_breathing: Vec<&gyroflow_proto::LensBreathingData> = frame.lens_breathing.iter()
+            .filter(|b| {
+                let ok = b.focal_scale.is_finite() && b.focal_scale > 0.0;
+                if !ok { invalid_breathing += 1; }
+                ok
+            })
+            .collect();
+        if invalid_breathing > 0 && !std::mem::replace(&mut self.warned_invalid_breathing_scale, true) {
+            log::warn!("Gyroflow protobuf: frame {} has {invalid_breathing} lens_breathing entry(ies) with non-positive or non-finite focal_scale, ignored (logged once)", frame.frame_number);
+        }
+        let mut emitted_breathing = false;
+        if valid_breathing.len() == 1 {
+            let scale = valid_breathing[0].focal_scale;
+            insert_tag(tag_map, tag!(parsed GroupId::LensBreathing, TagId::FocusBreathingScale, "Focus breathing scale", f32, |v| format!("{v:.5}"), scale, vec![]), options);
+            emitted_breathing = true;
+        } else if valid_breathing.len() > 1 {
+            let mut far = 0usize;
+            let mut untimed = 0usize;
+            let mut timed: Vec<(f64, f64)> = Vec::with_capacity(valid_breathing.len());
+            for b in &valid_breathing {
+                match b.sample_timestamp_us {
+                    Some(t_abs_us) if t_abs_us.is_finite() => {
+                        // Breathing timestamps are on the same camera clock as FrameMetadata.start_timestamp_us
+                        // (not shifted by the GPMD-passthrough IMU clock skew).
+                        let dt = t_abs_us - frame.start_timestamp_us;
+                        if dt.abs() < MAX_BREATHING_SAMPLE_OFFSET_US {
+                            timed.push((dt, b.focal_scale as f64));
+                        } else {
+                            far += 1;
+                        }
+                    }
+                    _ => untimed += 1,
+                }
+            }
+            if far > 0 && !std::mem::replace(&mut self.warned_far_breathing_sample, true) {
+                log::warn!("Gyroflow protobuf: frame {} has {far} lens_breathing sample(s) more than {} s from its start, left out as broken times (logged once)", frame.frame_number, MAX_BREATHING_SAMPLE_OFFSET_US / 1e6);
+            }
+            if untimed > 0 && !std::mem::replace(&mut self.warned_untimed_breathing_samples, true) {
+                log::warn!("Gyroflow protobuf: frame {} has {untimed} lens_breathing sample(s) without valid sample_timestamp_us in a multi-sample entry (logged once)", frame.frame_number);
+            }
+            if timed.len() >= 2 {
+                timed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let samples_vec: Vec<TimeScalar<f64>> = timed.into_iter().map(|(t, v)| TimeScalar { t, v }).collect();
+                insert_tag(tag_map, tag!(parsed GroupId::LensBreathing, TagId::FocusBreathingSamples, "Focus breathing samples", Vec_TimeScalar_f64, |v| format!("{:?}", v), samples_vec, vec![]), options);
+                emitted_breathing = true;
+            } else {
+                let fallback = timed.first().map(|(_, v)| *v as f32).unwrap_or(valid_breathing[0].focal_scale);
+                insert_tag(tag_map, tag!(parsed GroupId::LensBreathing, TagId::FocusBreathingScale, "Focus breathing scale", f32, |v| format!("{v:.5}"), fallback, vec![]), options);
+                emitted_breathing = true;
+            }
+        }
+        if emitted_breathing {
+            if let Some(applied) = frame.in_camera_breathing_scale.filter(|v| v.is_finite() && *v > 0.0) {
+                insert_tag(tag_map, tag!(parsed GroupId::LensBreathing, TagId::InCameraBreathingScale, "In-camera breathing scale", f32, |v| format!("{v:.5}"), applied, vec![]), options);
+            }
+        } else if frame.in_camera_breathing_scale.is_some() && !std::mem::replace(&mut self.warned_orphaned_in_camera_breathing, true) {
+            log::warn!("Gyroflow protobuf: frame {} sets in_camera_breathing_scale without valid lens_breathing data, ignored (logged once)", frame.frame_number);
         }
 
         // ---- Raw IMU samples → Gyroscope / Accelerometer / Magnetometer ----
@@ -1630,7 +1701,7 @@ mod tests {
     /// The IBIS and OIS sample times (frame-relative, µs) of every parsed frame
     fn stabilizer_times(messages: Vec<gyroflow_proto::Main>) -> Vec<(Vec<i32>, Vec<i32>)> {
         let mut parser = GyroflowProtobuf { vendor: "Gyroflow".into(), imu_orientation: "XYZ".into(), ..Default::default() };
-        let samples = parser.parse_messages(messages, |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default());
+        let samples = parser.parse_messages(messages, |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default()).unwrap();
         samples.iter().map(|s| {
             let map = s.tag_map.as_ref().unwrap();
             let times = |group: GroupId| map.get(&group).and_then(|g| g.get_t(TagId::Data) as Option<&Vec<TimeVector3<i32>>>).map(|v| v.iter().map(|x| x.t).collect()).unwrap_or_default();
@@ -1681,5 +1752,148 @@ mod tests {
         frame.ois = vec![gyroflow_proto::LensOisData { sample_timestamp_us: None, shift_x_nm: 100.0, ..Default::default() }];
         let parsed = stabilizer_times(vec![message]);
         assert_eq!(parsed[0], (vec![1_500], vec![1_500]));
+    }
+
+    fn parse_one(msg: gyroflow_proto::Main) -> GroupedTagMap {
+        let mut parser = GyroflowProtobuf { vendor: "Gyroflow".into(), imu_orientation: "XYZ".into(), ..Default::default() };
+        let samples = parser.parse_messages(vec![msg], |_| (), Arc::new(AtomicBool::new(false)), crate::InputOptions::default()).unwrap();
+        samples.into_iter().next().unwrap().tag_map.unwrap()
+    }
+
+    #[test]
+    fn lens_breathing_scalar_and_in_camera_scale_roundtrip() {
+        let mut msg = frame(1, 100_000.0, &[]);
+        let f = msg.frame.as_mut().unwrap();
+        f.lens_breathing = vec![gyroflow_proto::LensBreathingData { sample_timestamp_us: None, focal_scale: 1.016 }];
+        f.in_camera_breathing_scale = Some(1.0 / 1.016);
+
+        // Binary protobuf round-trip
+        let encoded = msg.encode_to_vec();
+        let decoded = gyroflow_proto::Main::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, msg);
+
+        // JSONL canonical round-trip (lowerCamelCase)
+        let line = proto_json::to_jsonl_line(&msg);
+        assert!(line.contains("\"lensBreathing\""), "{line}");
+        assert!(line.contains("\"focalScale\""), "{line}");
+        assert!(line.contains("\"inCameraBreathingScale\""), "{line}");
+        let from_json = proto_json::main_from_json(serde_json::from_str(&line).unwrap()).unwrap();
+        assert_eq!(from_json, msg);
+
+        // snake_case + single-object shorthand for repeated lens_breathing
+        let shorthand = serde_json::json!({
+            "magic_string": "GyroflowProtobuf",
+            "protocol_version": 1,
+            "frame": {
+                "start_timestamp_us": 100000.0,
+                "end_timestamp_us": 105000.0,
+                "frame_number": 1,
+                "lens_breathing": { "focal_scale": 1.016 },
+                "in_camera_breathing_scale": 0.984252
+            }
+        });
+        let from_short = proto_json::main_from_json(shorthand).unwrap();
+        assert_eq!(from_short.frame.as_ref().unwrap().lens_breathing.len(), 1);
+        assert!((from_short.frame.as_ref().unwrap().lens_breathing[0].focal_scale - 1.016).abs() < 1e-6);
+
+        // Emitted tags
+        let tags = parse_one(decoded);
+        let lb = tags.get(&GroupId::LensBreathing).expect("LensBreathing group");
+        assert_eq!(lb.get_t(TagId::FocusBreathingScale) as Option<&f32>, Some(&1.016));
+        assert!((*(lb.get_t(TagId::InCameraBreathingScale) as Option<&f32>).unwrap() - 1.0 / 1.016).abs() < 1e-6);
+        assert!(lb.get(&TagId::FocusBreathingSamples).is_none());
+    }
+
+    #[test]
+    fn lens_breathing_single_timed_entry_stays_uniform_and_multi_emits_samples() {
+        // Single timed entry still emits uniform scalar
+        let mut single = frame(1, 50_000.0, &[]);
+        single.frame.as_mut().unwrap().lens_breathing = vec![
+            gyroflow_proto::LensBreathingData { sample_timestamp_us: Some(52_500.0), focal_scale: 0.985 },
+        ];
+        let tags = parse_one(single);
+        let lb = tags.get(&GroupId::LensBreathing).unwrap();
+        assert_eq!(lb.get_t(TagId::FocusBreathingScale) as Option<&f32>, Some(&0.985));
+        assert!(lb.get(&TagId::FocusBreathingSamples).is_none());
+
+        // Multiple timed entries emit sorted frame-relative samples and drop far/invalid entries
+        let mut multi = frame(1, 50_000.0, &[]);
+        multi.frame.as_mut().unwrap().lens_breathing = vec![
+            gyroflow_proto::LensBreathingData { sample_timestamp_us: Some(55_000.0), focal_scale: 1.02 },
+            gyroflow_proto::LensBreathingData { sample_timestamp_us: Some(49_000.0), focal_scale: 1.00 },
+            gyroflow_proto::LensBreathingData { sample_timestamp_us: Some(52_000.0), focal_scale: -1.0 },
+            gyroflow_proto::LensBreathingData { sample_timestamp_us: Some(50_000.0 + 20_000_000.0), focal_scale: 1.05 },
+        ];
+        let tags = parse_one(multi);
+        let lb = tags.get(&GroupId::LensBreathing).unwrap();
+        assert!(lb.get(&TagId::FocusBreathingScale).is_none());
+        let samples = (lb.get_t(TagId::FocusBreathingSamples) as Option<&Vec<TimeScalar<f64>>>).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].t, -1_000.0);
+        assert!((samples[0].v - 1.00).abs() < 1e-6);
+        assert_eq!(samples[1].t, 5_000.0);
+        assert!((samples[1].v - 1.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lens_breathing_ignores_invalid_and_orphaned_in_camera_scale() {
+        // Orphaned in_camera_breathing_scale without lens_breathing is ignored
+        let mut orphan = frame(1, 0.0, &[]);
+        orphan.frame.as_mut().unwrap().in_camera_breathing_scale = Some(0.98);
+        assert!(parse_one(orphan).get(&GroupId::LensBreathing).is_none());
+
+        // Non-positive or NaN focal_scale is ignored, along with in_camera_breathing_scale
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let mut msg = frame(1, 0.0, &[]);
+            msg.frame.as_mut().unwrap().lens_breathing = vec![gyroflow_proto::LensBreathingData { sample_timestamp_us: None, focal_scale: bad }];
+            msg.frame.as_mut().unwrap().in_camera_breathing_scale = Some(0.98);
+            assert!(parse_one(msg).get(&GroupId::LensBreathing).is_none(), "bad={bad}");
+        }
+
+        // Valid focal_scale with invalid in_camera_breathing_scale keeps focal_scale and drops applied
+        let mut bad_applied = frame(1, 0.0, &[]);
+        bad_applied.frame.as_mut().unwrap().lens_breathing = vec![gyroflow_proto::LensBreathingData { sample_timestamp_us: None, focal_scale: 1.01 }];
+        bad_applied.frame.as_mut().unwrap().in_camera_breathing_scale = Some(0.0);
+        let tags = parse_one(bad_applied);
+        let lb = tags.get(&GroupId::LensBreathing).unwrap();
+        assert_eq!(lb.get_t(TagId::FocusBreathingScale) as Option<&f32>, Some(&1.01));
+        assert!(lb.get(&TagId::InCameraBreathingScale).is_none());
+
+        // Explicit JSON null for repeated/optional fields is tolerated per proto3 JSON spec
+        let with_null = serde_json::json!({
+            "magicString": "GyroflowProtobuf",
+            "protocolVersion": 1,
+            "frame": {
+                "startTimestampUs": 1000.0,
+                "endTimestampUs": 6000.0,
+                "frameNumber": 1,
+                "lensBreathing": null,
+                "inCameraBreathingScale": null
+            }
+        });
+        let parsed = proto_json::main_from_json(with_null).expect("null fields must not drop the frame");
+        assert!(parsed.frame.as_ref().unwrap().lens_breathing.is_empty());
+        assert!(parsed.frame.as_ref().unwrap().in_camera_breathing_scale.is_none());
+    }
+
+    #[test]
+    fn lens_breathing_samples_use_frame_start_clock_not_gpmd_skewed_clock() {
+        // Simulate a GPMD-passthrough stream with a 20 s clock skew between start_timestamp_us and IMU.
+        // Breathing timestamps are on the start_timestamp_us clock and must NOT be dropped as "far" or shifted.
+        let mut msg = frame(1, 20_000_000.0, &[]);
+        msg.header.as_mut().unwrap().camera.as_mut().unwrap().additional_data =
+            Some(r#"{"gpmd":{"format":"gyroflow_protobuf_gpmd"}}"#.into());
+        let f = msg.frame.as_mut().unwrap();
+        f.imu = vec![gyroflow_proto::ImuData { sample_timestamp_us: Some(0.0), gyroscope_x: 1.0, ..Default::default() }];
+        f.lens_breathing = vec![
+            gyroflow_proto::LensBreathingData { sample_timestamp_us: Some(20_000_000.0), focal_scale: 1.00 },
+            gyroflow_proto::LensBreathingData { sample_timestamp_us: Some(20_005_000.0), focal_scale: 1.02 },
+        ];
+        let tags = parse_one(msg);
+        let lb = tags.get(&GroupId::LensBreathing).unwrap();
+        let samples = (lb.get_t(TagId::FocusBreathingSamples) as Option<&Vec<TimeScalar<f64>>>).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].t, 0.0);
+        assert_eq!(samples[1].t, 5_000.0);
     }
 }

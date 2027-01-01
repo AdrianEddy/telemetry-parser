@@ -2,11 +2,12 @@
 // Copyright © 2021 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut headers = None;
 
     let mut gyro = Vec::new();
@@ -15,10 +16,11 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     let mut magn = Vec::new();
     let mut quat = Vec::new();
 
+    let mut row_timestamp = 0.0;
     let mut last_timestamp = 0.0;
     let mut first_timestamp = 0.0;
 
-    let mut csv = csv::ReaderBuilder::new()
+    let csv = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .trim(csv::Trim::All)
@@ -27,21 +29,24 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
 
     let default_step = 1.0 / 200.0; // 200 Hz
 
-    for row in csv.records() {
+    let mut rows = util::Rows::new(csv, cancel_flag);
+    while let Some(row) = rows.next() {
         let row = row?;
         if let Some(ref h) = headers {
             let map = util::create_csv_map(&row, &h);
 
-            let chip_time = *map.get("ChipTime").unwrap();
+            let Some(&chip_time) = map.get("ChipTime") else { rows.leave_out(); continue; };
             let ts = if !chip_time.is_empty() {
-                chrono::NaiveDateTime::parse_from_str(chip_time, "%Y-%m-%d %H:%M:%S%.3f").unwrap_or_default().and_utc().timestamp_millis() as f64 / 1000.0
+                let Ok(time) = chrono::NaiveDateTime::parse_from_str(chip_time, "%Y-%m-%d %H:%M:%S%.3f") else { rows.leave_out(); continue; };
+                time.and_utc().timestamp_millis() as f64 / 1000.0
             } else {
-                last_timestamp + default_step
+                row_timestamp + default_step
             };
+            row_timestamp = ts;
             if first_timestamp == 0.0 {
                 first_timestamp = ts;
             }
-            last_timestamp = ts;
+            let readings_before = accl.len() + gyro.len() + angl.len() + magn.len() + quat.len();
 
             crate::try_block!({
                 accl.push(TimeVector3 {
@@ -86,10 +91,14 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
                     ]
                 });
             });
+            if accl.len() + gyro.len() + angl.len() + magn.len() + quat.len() == readings_before { rows.leave_out(); continue; }
+            last_timestamp = ts;
         } else if row.len() > 3 {
             headers = Some(row.iter().map(|x| x.trim().into()).collect::<Vec<String>>());
         }
     }
+
+    rows.finish(!gyro.is_empty() || !accl.is_empty() || !angl.is_empty() || !magn.is_empty() || !quat.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 
@@ -111,7 +120,5 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
 
     util::insert_tag(&mut map, tag!(parsed GroupId::Quaternion,                    TagId::Data, "Quaternion data",   Vec_TimeArray4_f64,  |v| format!("{:?}", v), quat, vec![]), &options);
 
-    Ok(vec![
-        SampleInfo { timestamp_ms: first_timestamp as f64, duration_ms: (last_timestamp - first_timestamp) as f64, tag_map: Some(map), ..Default::default() }
-    ])
+    Ok(vec![util::log_sample(first_timestamp, last_timestamp, map)])
 }

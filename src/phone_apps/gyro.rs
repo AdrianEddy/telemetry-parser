@@ -2,6 +2,7 @@
 // Copyright © 2021 Adrian <adrian.eddy at gmail>
 
 use std::io::*;
+use std::sync::atomic::AtomicBool;
 
 use crate::tags_impl::*;
 use crate::*;
@@ -11,7 +12,7 @@ pub fn detect(buffer: &[u8]) -> bool {
     memmem::find(buffer, b"Time, Rotation Rate (X), Rotation Rate (Y), Rotation Rate (Z)").is_some()
 }
 
-pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
+pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBool, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
     let mut gyro = Vec::new();
 
     let mut last_timestamp = 0.0;
@@ -23,15 +24,16 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
         .from_reader(stream);
 
     let h = csv.headers()?.clone();
-    for row in csv.records() {
+    let mut rows = util::Rows::new(csv, cancel_flag);
+    while let Some(row) = rows.next() {
         let row = row?;
         let map = util::create_csv_map_hdr(&row, &h);
 
-        let mut ts = map.get("Time").unwrap_or(&"0.0").parse::<f64>().unwrap_or(0.0); // seconds since UNIX epoch
+        let Some(mut ts) = map.get("Time").and_then(|x| x.parse::<f64>().ok()) else { rows.leave_out(); continue; }; // seconds since UNIX epoch
         if first_timestamp == 0.0 {
             first_timestamp = ts;
         }
-        last_timestamp = ts;
+        let (time, readings_before) = (ts, gyro.len());
         ts -= first_timestamp;
 
         crate::try_block!({
@@ -42,7 +44,10 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
                 z: map.get("Rotation Rate (Z)")?.parse::<f64>().ok()?
             });
         });
+        if gyro.len() == readings_before { rows.leave_out(); continue; }
+        last_timestamp = time;
     }
+    rows.finish(!gyro.is_empty())?;
 
     let mut map = GroupedTagMap::new();
 
@@ -52,7 +57,5 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, options: crate::InputOp
     let imu_orientation = "XYZ"; // TODO
     util::insert_tag(&mut map, tag!(parsed GroupId::Gyroscope,     TagId::Orientation, "IMU orientation", String, |v| v.to_string(), imu_orientation.into(), Vec::new()), &options);
 
-    Ok(vec![
-        SampleInfo { timestamp_ms: first_timestamp as f64, duration_ms: (last_timestamp - first_timestamp) as f64, tag_map: Some(map), ..Default::default() }
-    ])
+    Ok(vec![util::log_sample(first_timestamp, last_timestamp, map)])
 }

@@ -89,7 +89,7 @@ const QUATERNION_FIELDS: &[&str] = &["quat", "quaternion", "imu_rotation", "quat
 const IMU_VECTORS: &[&str] = &["gyroscope", "accelerometer", "magnetometer"];
 
 /// Repeated fields, where a lone object stands in for a one-element array.
-const REPEATED_FIELDS: &[&str] = &["lens", "imu", "quaternions", "ois", "ibis", "eis", "gps"];
+const REPEATED_FIELDS: &[&str] = &["lens", "imu", "quaternions", "ois", "ibis", "eis", "gps", "lens_breathing"];
 
 // ------------------------------------------------------------------ helpers --
 
@@ -159,6 +159,10 @@ fn normalize(v: &mut Value) {
 
 fn normalize_object(v: &mut Value) {
     let Some(obj) = v.as_object_mut() else { return };
+
+    // Proto3 canonical JSON accepts explicit `null` for any field as its default value;
+    // drop nulls before serde sees them so a null repeated/scalar field never fails the whole message.
+    obj.retain(|_, val| !val.is_null());
 
     // Stringify the JSON-in-a-string payloads first, so the recursion below
     // leaves their own keys — a gyroflow lens profile's, say — alone.

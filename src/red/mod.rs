@@ -333,7 +333,7 @@ impl RedR3d {
             let items = (atoms.frames.len() + atoms.data.len()).max(1) as f64;
 
             for (k, &(offset, size)) in atoms.frames.iter().enumerate() {
-                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break 'files; }
+                util::check_cancelled(&cancel_flag)?;
                 progress_cb((i as f64 + k as f64 / items) / total_count);
                 let index = frame_index + k as u64;
                 let atom_data_len = (size - 8) as usize;
@@ -421,7 +421,7 @@ impl RedR3d {
             // contents are read, and these are read in parts up to where they end, so that a damaged size reads no garbage
             // and takes no more memory than a part
             for (k, &(name, offset, size)) in atoms.data.iter().enumerate() {
-                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break 'files; }
+                util::check_cancelled(&cancel_flag)?;
                 progress_cb((i as f64 + (atoms.frames.len() + k) as f64 / items) / total_count);
                 let end = (offset + size).min(filesize);
                 if end <= offset + 4096 {

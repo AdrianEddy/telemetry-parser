@@ -17,6 +17,9 @@ pub struct Vuze {
     frame_readout_time: Option<f64>,
 }
 
+/// The boxes in `moov/udta` a file of the camera is told by
+pub(crate) const BOXES: [&[u8; 4]; 4] = [b"bmdt", b"modl", b"slno", b"cali"];
+
 impl Vuze {
     pub fn camera_type(&self) -> String {
         "Vuze".to_owned()
@@ -37,13 +40,7 @@ impl Vuze {
     }
 
     pub fn detect<P: AsRef<std::path::Path>>(buffer: &[u8], _filepath: P, _options: &crate::InputOptions) -> Option<Self> {
-        if memmem::find(buffer, b"bmdt").is_some() &&
-           memmem::find(buffer, b"modl").is_some() &&
-           memmem::find(buffer, b"slno").is_some() &&
-           memmem::find(buffer, b"cali").is_some() {
-            return Some(Self::default());
-        }
-        None
+        BOXES.iter().all(|name| memmem::find(buffer, *name).is_some()).then(Self::default)
     }
 
     pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, _size: u64, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
@@ -67,7 +64,7 @@ impl Vuze {
             if size == 0 || typ == 0 { break; }
             let org_pos = stream.stream_position()?;
 
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
 
             if typ == fourcc("moov") || typ == fourcc("udta") {
                 continue; // go inside these boxes
@@ -108,7 +105,7 @@ impl Vuze {
                 if typ == fourcc("bmdt") { // IMU data
                     let buf = util::read_box_data(stream, size, header_size)?;
 
-                    let data = records::parse(&buf, &cancel_flag, &progress_cb);
+                    let data = records::parse(&buf, &cancel_flag, &progress_cb)?;
                     self.frame_readout_time = data.readout_ms;
                     gyro.extend(data.gyro);
                     accl.extend(data.accl);

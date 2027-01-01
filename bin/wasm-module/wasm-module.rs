@@ -437,7 +437,7 @@ impl Parser {
         set(&o, "model", &self.model.clone().into());
         set(&o, "parser", &self.input.parser_name().into());
         set(&o, "size", &JsValue::from_f64(self.size as f64));
-        let samples = self.input.samples.as_deref().unwrap_or_default();
+        let samples = &self.input.samples;
         set(&o, "sample_count", &JsValue::from_f64(samples.len() as f64));
         let mut tracks: Vec<usize> = samples.iter().map(|s| s.track_index).collect();
         tracks.sort_unstable();
@@ -478,7 +478,7 @@ impl Parser {
 
     /// Where the samples are: `{ t, d, track }`, their timestamps and durations in ms and their tracks, by index
     pub fn sample_times(&self) -> JsValue {
-        let samples = self.input.samples.as_deref().unwrap_or_default();
+        let samples = &self.input.samples;
         let t: Vec<f64> = samples.iter().map(|s| s.timestamp_ms).collect();
         let d: Vec<f64> = samples.iter().map(|s| s.duration_ms).collect();
         let track: Vec<u32> = samples.iter().map(|s| s.track_index as u32).collect();
@@ -495,7 +495,7 @@ impl Parser {
         struct Entry<'a> { first: &'a TagDescription, count: usize }
         let mut order: Vec<(String, String)> = Vec::new();
         let mut entries: HashMap<(String, String), Entry> = HashMap::new();
-        for sample in self.input.samples.as_deref().unwrap_or_default() {
+        for sample in &self.input.samples {
             let Some(map) = &sample.tag_map else { continue; };
             for (group, tags) in map {
                 for (tag, desc) in tags {
@@ -537,7 +537,7 @@ impl Parser {
     /// it, cut to `max_text` bytes; `values` has the values of the `[group, tag]` pairs of `wanted`, as JSON, `null`
     /// for the ones the sample doesn't have
     pub fn sample(&self, index: usize, wanted: JsValue, max_text: Option<usize>) -> Result<JsValue, JsValue> {
-        let samples = self.input.samples.as_deref().unwrap_or_default();
+        let samples = &self.input.samples;
         let sample = samples.get(index).ok_or_else(|| JsValue::from(js_sys::Error::new("No such sample")))?;
         let max_text = max_text.unwrap_or(1200);
         let o = Object::new();
@@ -587,7 +587,7 @@ impl Parser {
 
     /// The samples that have a tag, by index
     pub fn tag_samples(&self, group: &str, tag: &str) -> Uint32Array {
-        let list: Vec<u32> = self.input.samples.as_deref().unwrap_or_default().iter().enumerate()
+        let list: Vec<u32> = self.input.samples.iter().enumerate()
             .filter(|(_, s)| find_tag(s, group, tag).is_some())
             .map(|(i, _)| i as u32)
             .collect();
@@ -596,14 +596,14 @@ impl Parser {
 
     /// The value of a tag of the sample `index`, as a JavaScript value (`null` when the sample doesn't have it)
     pub fn tag_value(&self, index: usize, group: &str, tag: &str) -> JsValue {
-        self.input.samples.as_deref().unwrap_or_default().get(index)
+        self.input.samples.get(index)
             .and_then(|s| find_tag(s, group, tag))
             .map_or(JsValue::NULL, |d| to_js(&d.value))
     }
 
     /// The value of a tag of the sample `index`, as pretty-printed JSON (`null` when the sample doesn't have it)
     pub fn tag_json(&self, index: usize, group: &str, tag: &str) -> Option<String> {
-        let sample = self.input.samples.as_deref().unwrap_or_default().get(index)?;
+        let sample = self.input.samples.get(index)?;
         let desc = find_tag(sample, group, tag)?;
         if let TagValue::Unknown(t) = &desc.value {
             return Some(serde_json::to_string(&serde_json::json!({ "hex": util::to_hex(&t.raw_data) })).unwrap_or_default());
@@ -622,7 +622,7 @@ impl Parser {
         let mut any_list = false;
         let mut truncated = false;
         let mut buf = Vec::new();
-        'samples: for sample in self.input.samples.as_deref().unwrap_or_default() {
+        'samples: for sample in &self.input.samples {
             let Some(desc) = find_tag(sample, group, tag) else { continue; };
             if matches!(desc.value, TagValue::Unknown(_)) { continue; }
             let json = match serde_json::to_value(&desc.value) { Ok(v) => v, Err(_) => continue };
@@ -673,7 +673,6 @@ impl Parser {
     /// each `{ t, v }` (the time of each reading in ms, and its x, y, z: °/s, m/s², the magnetometer's unit) or `null`
     /// for a sensor the file has none of
     pub fn imu_readings(&self, orientation: Option<String>) -> Result<JsValue, JsValue> {
-        if self.input.samples.is_none() { return Err(JsValue::from(js_sys::Error::new("No metadata"))); }
         let readings = util::imu_readings(&self.input, orientation).map_err(io_err)?;
         let o = Object::new();
         for (name, sensor) in [("gyro", &readings.gyro), ("accl", &readings.accl), ("magn", &readings.magn)] {
@@ -693,7 +692,6 @@ impl Parser {
     /// (`util::normalized_imu_interpolated`): `{ t, gyro, accl, magn }`, the time of each reading in ms and its x, y, z
     /// (°/s, m/s² and the magnetometer's unit), `null` for a sensor the file has none of, NaN for readings without it
     pub fn imu(&self, orientation: Option<String>) -> Result<JsValue, JsValue> {
-        if self.input.samples.is_none() { return Err(JsValue::from(js_sys::Error::new("No metadata"))); }
         let data = util::normalized_imu_interpolated(&self.input, orientation).map_err(io_err)?;
         let n = data.len();
         let mut t = Vec::with_capacity(n);
@@ -719,7 +717,7 @@ impl Parser {
 
     /// All the samples' tags as JSON, `[{ group: { tag: value } }]` (the formatted values with `human_readable`)
     pub fn telemetry_json(&self, human_readable: Option<bool>) -> Result<String, JsValue> {
-        let samples = self.input.samples.as_ref().ok_or_else(|| JsValue::from("No metadata"))?;
+        let samples = &self.input.samples;
         let mut output = Vec::with_capacity(samples.len());
         for info in samples {
             let Some(groups_map) = &info.tag_map else { continue; };
@@ -739,9 +737,7 @@ impl Parser {
     // Kept for existing users of the module ------------------------------------------------------------------------
 
     pub fn telemetry(&self, human_readable: Option<bool>) -> Result<JsValue, JsValue> {
-        if self.input.samples.is_none() { return Err(JsValue::from("No metadata")); }
-
-        let samples = self.input.samples.as_ref().unwrap();
+        let samples = &self.input.samples;
         let mut output = Vec::with_capacity(samples.len());
 
         for info in samples {
@@ -769,8 +765,6 @@ impl Parser {
     }
 
     pub fn normalized_imu(&self, orientation: Option<String>) -> Result<JsValue, JsValue> {
-        if self.input.samples.is_none() { return Err(JsValue::from("No metadata")); }
-
         let imu_data = util::normalized_imu(&self.input, orientation).map_err(io_err)?;
 
         Ok(serde_wasm_bindgen::to_value(&imu_data).unwrap())
@@ -832,7 +826,7 @@ pub fn telemetry_flat(data: &[u8], filename: &str, filter: &str) -> Result<Float
 
     let mut stream = std::io::Cursor::new(data);
     let mut input = Input::from_stream_with_options(&mut stream, data.len() as u64, filename, |_| (), Arc::new(AtomicBool::new(false)), options).map_err(io_err)?;
-    let samples = input.samples.take().ok_or_else(|| JsValue::from(js_sys::Error::new("No metadata")))?;
+    let samples = std::mem::take(&mut input.samples);
 
     let mut out: Vec<f64> = vec![0.0];
     let mut frames = 0u64;

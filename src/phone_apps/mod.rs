@@ -54,12 +54,12 @@ impl PhoneApps {
 
     pub fn parse<T: Read + Seek, F: Fn(f64)>(&mut self, stream: &mut T, size: u64, progress_cb: F, cancel_flag: Arc<AtomicBool>, options: crate::InputOptions) -> Result<Vec<SampleInfo>> {
         match self.model.as_deref() {
-            Some("Sensor Logger")           => sensor_logger        ::parse(stream, size, options),
-            Some("GF Recorder")             => gf_recorder          ::parse(stream, size, options),
-            Some("Gyro")                    => gyro                 ::parse(stream, size, options),
-            Some("Sensor Logger Android")   => sensor_logger_android::parse(stream, size, &self.path, options),
-            Some("Sensor Record")           => sensor_record        ::parse(stream, size, options),
-            Some("OpenCamera Sensors")      => opencamera_sensors   ::parse(stream, size, &self.path, options),
+            Some("Sensor Logger")           => sensor_logger        ::parse(stream, size, &cancel_flag, options),
+            Some("GF Recorder")             => gf_recorder          ::parse(stream, size, &cancel_flag, options),
+            Some("Gyro")                    => gyro                 ::parse(stream, size, &cancel_flag, options),
+            Some("Sensor Logger Android")   => sensor_logger_android::parse(stream, size, &self.path, &cancel_flag, options),
+            Some("Sensor Record")           => sensor_record        ::parse(stream, size, &cancel_flag, options),
+            Some("OpenCamera Sensors")      => opencamera_sensors   ::parse(stream, size, &self.path, &cancel_flag, options),
             Some("Film it")                 => filmit               ::parse(stream, size, progress_cb, cancel_flag, options),
             _ => {
                 Err(ErrorKind::InvalidInput.into())

@@ -61,7 +61,6 @@ impl Canon {
             crate::sony::mxf::parse_with_klvs(stream, size, progress_cb, cancel_flag, None, &options, parse_tags, &mxf_packs::KEYS, mxf_packs::parse_klv)?
         } else {
             let mut samples = Vec::new();
-            let cancel_flag2 = cancel_flag.clone();
             util::get_metadata_track_samples(stream, size, true, |mut info: SampleInfo, data: &[u8], file_position: u64, _video_md: Option<&VideoMetadata>| {
                 if size > 0 {
                     progress_cb(file_position as f64 / size as f64);
@@ -143,11 +142,10 @@ impl Canon {
                         }
                         info.tag_map = Some(map);
                         samples.push(info.clone());
-                        if options.probe_only {
-                            cancel_flag2.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
+                        return util::enough_when(options.probe_only);
                     }
                 }
+                ControlFlow::Continue(())
             }, cancel_flag)?;
             samples
         };

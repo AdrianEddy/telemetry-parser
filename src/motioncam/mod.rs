@@ -157,7 +157,7 @@ impl MotionCam {
         let mut loaded: Vec<Frame> = Vec::with_capacity(frames.len());
         let mut previous_shading = None;
         for (i, frame) in frames.iter().enumerate() {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            util::check_cancelled(&cancel_flag)?;
             let md = read_frame_metadata(stream, frame.offset, file_size).unwrap_or_else(|e| {
                 log::warn!("MotionCam frame at {}: {e}", frame.offset);
                 Value::Null

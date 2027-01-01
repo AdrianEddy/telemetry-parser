@@ -64,8 +64,8 @@ impl BlackBox {
     }
 
     fn parse_field_name(field: &str) -> FieldType {
-        if let Some(pos) = field.find('[') {
-            let idx = (&field[pos+1..pos+2]).parse::<u8>().unwrap();
+        let index = |pos: usize| field.get(pos+1..pos+2)?.parse::<u8>().ok();
+        if let Some((pos, idx)) = field.find('[').and_then(|pos| Some((pos, index(pos)?))) {
             match &field[..pos] {
                 "GPS_coord" |
                 "GPS_home" => FieldType::Vector2(field[..pos].to_owned(), idx),
@@ -143,27 +143,28 @@ impl BlackBox {
 
         if gyro_only && desc.group != GroupId::Gyroscope && desc.group != GroupId::Accelerometer { return; }
 
+        // The first of a vector starts its reading, the others belong to one that has started: that of a rejected value has not
         match &mut desc.value {
             TagValue::Vec_TimeScalar_i64(vec) => {
                 vec.get_mut().push(TimeScalar { t: time, v: val as i64 });
             },
             TagValue::Vec_TimeArray2_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeArray2 { t: time, v: [val as f64, 0.0] }),
-                _ => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ => if let Some(v) = vec.get_mut().last_mut().filter(|x| x.t == time).and_then(|x| x.v.get_mut(i as usize)) { *v = val as f64; }
             },
             TagValue::Vec_TimeVector3_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeVector3 { t: time, x: val as f64, ..Default::default() }),
-                1 => vec.get_mut().last_mut().unwrap().y = val as f64,
-                2 => vec.get_mut().last_mut().unwrap().z = val as f64,
-                _ => { }
+                _ => if let Some(last) = vec.get_mut().last_mut().filter(|x| x.t == time) {
+                    match i { 1 => last.y = val as f64, 2 => last.z = val as f64, _ => { } }
+                }
             },
             TagValue::Vec_TimeArray4_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeArray4 { t: time, v: [val as f64, 0.0, 0.0, 0.0] }),
-                _ => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ => if let Some(v) = vec.get_mut().last_mut().filter(|x| x.t == time).and_then(|x| x.v.get_mut(i as usize)) { *v = val as f64; }
             }
             TagValue::Vec_TimeArray8_f64(vec) => match i {
                 0 => vec.get_mut().push(TimeArray8 { t: time, v: [val as f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }),
-                _ => vec.get_mut().last_mut().unwrap().v[i as usize] = val as f64,
+                _ => if let Some(v) = vec.get_mut().last_mut().filter(|x| x.t == time).and_then(|x| x.v.get_mut(i as usize)) { *v = val as f64; }
             }
             _ => { panic!("Unknown field type"); }
         }
