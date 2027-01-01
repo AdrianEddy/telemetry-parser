@@ -86,7 +86,5 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, cancel_flag: &AtomicBoo
     util::insert_tag(&mut map, tag!(parsed GroupId::Magnetometer,  TagId::Data, "Magnetometer data", Vec_TimeVector3_f64, |v| format!("{:?}", v), magn, vec![]), &options);
     util::insert_tag(&mut map, tag!(parsed GroupId::Magnetometer,  TagId::Unit, "Magnetometer unit", String, |v| v.to_string(), "μT".into(), Vec::new()), &options);
 
-    Ok(vec![
-        SampleInfo { timestamp_ms: first_timestamp as f64, duration_ms: (last_timestamp - first_timestamp) as f64, tag_map: Some(map), ..Default::default() }
-    ])
+    Ok(vec![util::log_sample(first_timestamp / 1000.0, last_timestamp / 1000.0, map)])
 }

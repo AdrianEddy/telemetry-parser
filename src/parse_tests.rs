@@ -471,7 +471,7 @@ fn an_opencamera_recordings_length_is_from_its_first_reading_to_its_last() {
     let path = folder.write("VID_1gyro.csv", log.as_bytes());
     let input = Input::from_stream(&mut Cursor::new(log.as_bytes()), log.len() as u64, &path, |_| (), Arc::default()).unwrap();
     assert_eq!(gyroscope_readings(&input).len(), 100);
-    assert!((input.samples[0].duration_ms - 0.99).abs() < 1e-9, "{}", input.samples[0].duration_ms);
+    assert!((input.samples[0].duration_ms - 990.0).abs() < 1e-6, "{}", input.samples[0].duration_ms);
 }
 
 /// A network's stream gives a read less than it asks for
@@ -492,4 +492,21 @@ fn a_stream_of_short_reads_is_read_whole() {
         assert_eq!((input.parser_name(), input.samples.len()), (parser, whole.samples.len()), "{name}");
         assert_eq!(gyroscope_readings(&input).len(), gyroscope_readings(&whole).len(), "{name}");
     }
+}
+
+/// A reading's time is in seconds and a sample's in milliseconds, whatever unit the log's rows are in
+#[test]
+fn a_logs_length_is_in_milliseconds() {
+    let mut stated = 0;
+    for log in logs() {
+        let input = parse(&log.of_rows(100), log.1, false, &Arc::default(), |_| ()).unwrap();
+        let length = input.samples[0].duration_ms;
+        // These state none
+        if matches!(log.0, "GyroflowGcsv" | "BlackBox" | "ArduPilot" | "Runcam") { assert_eq!(length, 0.0, "{}", log.1); continue; }
+        let readings = gyroscope_readings(&input);
+        let of_readings = (readings[99].t - readings[0].t) * 1000.0;
+        assert!((length - of_readings).abs() < 1e-3 && length > 0.0, "{}: {length} ms, its readings' {of_readings}", log.1);
+        stated += 1;
+    }
+    assert_eq!(stated, 10);
 }

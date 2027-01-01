@@ -397,6 +397,11 @@ pub(crate) fn report_rows_left_out(left_out: usize, has_readings: bool) -> Resul
     Ok(())
 }
 
+/// The one sample of a log whose readings are from the time `first` to the time `last`, in seconds
+pub(crate) fn log_sample(first: f64, last: f64, map: GroupedTagMap) -> SampleInfo {
+    SampleInfo { timestamp_ms: first * 1000.0, duration_ms: (last - first) * 1000.0, tag_map: Some(map), ..Default::default() }
+}
+
 /// The number a log's header states under `name`, `default` without one. An error for one that is no number: the readings
 /// it scales can't be read
 pub(crate) fn header_number(header: &mut BTreeMap<String, String>, name: &str, default: f64) -> Result<f64> {

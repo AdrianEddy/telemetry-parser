@@ -86,7 +86,5 @@ pub fn parse<T: Read + Seek>(stream: &mut T, _size: u64, path: &str, cancel_flag
     util::insert_tag(&mut map, tag!(parsed GroupId::Accelerometer, TagId::Orientation, "IMU orientation", String, |v| v.to_string(), imu_orientation.into(), Vec::new()), &options);
     util::insert_tag(&mut map, tag!(parsed GroupId::Magnetometer,  TagId::Orientation, "IMU orientation", String, |v| v.to_string(), imu_orientation.into(), Vec::new()), &options);
 
-    Ok(vec![
-        SampleInfo { timestamp_ms: first_timestamp as f64, duration_ms: (last_timestamp - first_timestamp) as f64, tag_map: Some(map), ..Default::default() }
-    ])
+    Ok(vec![util::log_sample(first_timestamp * 1.0e-9, last_timestamp * 1.0e-9, map)])
 }

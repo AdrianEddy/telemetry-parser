@@ -213,11 +213,6 @@ impl EspLog {
             &options
         );
 
-        Ok(vec![SampleInfo {
-            timestamp_ms: first_ts,
-            duration_ms: last_ts - first_ts,
-            tag_map: Some(map),
-            ..Default::default()
-        }])
+        Ok(vec![util::log_sample(first_ts, last_ts, map)])
     }
 }
